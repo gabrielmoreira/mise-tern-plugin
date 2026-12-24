@@ -16,7 +16,8 @@ const SUITES: Record<string, string[]> = {
 
 function run(cmd: string, args: string[], label: string): boolean {
   console.log(`\n=== ${label}`);
-  const r = spawnSync(cmd, args, { cwd: root, stdio: "inherit" });
+  // A suite that stops on an error may leave timers that keep its process alive.
+  const r = spawnSync(cmd, args, { cwd: root, stdio: "inherit", timeout: 600_000 });
   return r.status === 0;
 }
 

@@ -39,34 +39,55 @@ local function has_text(out, needle: string): boolean
 	return false
 end
 
-local function render(S, name: string)
-	local fields = {}
-	local rows = {}
-	local function input(key, placeholder, _aria, editor_rows)
-		rows[key] = editor_rows
+local function render(S, name: string, texts: { [string]: string }?)
+	local inputs = {}
+	local function input(key, placeholder, _aria, _icon)
+		inputs[key] = true
 		return { k = "input", p = { key = key, placeholder = placeholder } }
 	end
-	local texts = fields
-	local ok, main, dock = pcall(View.render, S, { filter = input("f_filter", "Filter"), task_filter = input("f_task", "Filter tasks") })
+	local ok, main = pcall(View.render, S, input)
 	check(name .. ": renders", ok, main)
 	if not ok then return collect(nil) end
 	local out = collect(main)
-	local dlg = View.dialog(S, input, function(key) return texts[key] or "" end)
-	if dlg then
-		local d = { k = "col", p = {}, c = dlg.children }
-		local dout = collect(d)
-		for _, f in dlg.foot or {} do collect(f, dout) end
-		for _, t in dout.text do table.insert(out.text, t) end
-		for _, a in dout.acts do table.insert(out.acts, a) end
-		out.dialog = { title = dlg.title, fields = dlg.fields, text = dout.text, acts = dout.acts, rows = table.clone(rows) }
-		for _, f in dlg.foot or {} do if f.p and f.p.actions then table.insert(out.dialog.acts, f.p.actions.click) end end
+	out.inputs = inputs
+	out.keys = {}
+	-- The panel reads "/" in a key as nesting, and two rows with one key would share an element.
+	local bad
+	local function keys(node)
+		local k = node.p and node.p.key
+		if k then
+			if string.find(k, "/", 1, true) or out.keys[k] then bad = k end
+			out.keys[k] = true
+		end
+		for _, c in node.c or {} do keys(c) end
+	end
+	keys(main)
+	check(name .. ": keys are unique and flat", bad == nil, bad)
+	if S.dialog then
+		local shown = {}
+		inputs = shown
+		local dlg = View.dialog(S, input, function(key) return (texts and texts[key]) or "" end)
+		local d = collect({ k = "col", p = {}, c = table.move(dlg.foot, 1, #dlg.foot, #dlg.children + 1, table.clone(dlg.children)) })
+		d.title, d.fields = dlg.title, shown
+		out.dialog = d
+		-- Tab order, focus and what counts as typed all come from this list.
+		local listed = {}
+		for _, key in View.dialog_fields(S.dialog) do listed[key] = true end
+		local same = true
+		for key in shown do same = same and listed[key] == true end
+		for key in listed do same = same and shown[key] == true end
+		check(name .. ": every field drawn is a field the host knows", same)
 	end
 	return out
 end
 
-local function settled(S, keys)
+local function acts(out, name: string): boolean
+	return table.find(out.acts, name) ~= nil
+end
+
+local function settled(S)
 	return Shim.wait_for(function()
-		for _, k in keys do
+		for _, k in Store.needs(S) do
 			local d = S.ds[k]
 			if not d or d.status == "loading" then return false end
 		end
@@ -74,142 +95,203 @@ local function settled(S, keys)
 	end, 60)
 end
 
-local proj = w.project("app", '[tools]\njq = "1.7.1"\n\n[tasks.build]\ndescription = "Build the app"\nrun = "echo hi"\n[tasks.multi]\nrun = [\n  "a",\n  "b",\n]\n')
+fs.writeFile(w.env.MISE_GLOBAL_CONFIG_FILE, '[tools]\nshfmt = "3.10.0"\njq = "1.6"\n')
+local proj = w.project("app", '[tools]\njq = "1.7.1"\n\n[tasks.build]\ndescription = "Build the app"\nrun = "echo hi"\n[tasks.multi]\nrun = [\n  "a",\n  "b",\n]\n[tasks."check:a"]\nrun = "a"\n[tasks."check:b"]\nrun = "b"\n[tasks."check:c"]\nrun = "c"\n')
 Shim.tern.kv.set("mise.focus", { cwd = proj })
-local S = Store.new({ redraw = function() end, effect = function() end })
+local effects = {}
+local S = Store.new({ redraw = function() end, effect = function(_, kind, data) table.insert(effects, { kind, data }) end })
 
 Lib.section("before mise is known")
-local out = render(S, "idle")
-check("shows the folder chip", true)
+render(S, "idle")
 Store.start(S)
 Shim.wait_for(function() return S.setup.status == "ok" end, 40)
-settled(S, { "current", "global", "local", "all" })
+settled(S)
+
+Lib.section("the project screen")
+local out = render(S, "home")
+check("names the folder", has_text(out, "app"))
+check("its counters lead to the lists", acts(out, "go=tools:missing") and acts(out, "go=tools:updates") and acts(out, "go=tasks:local") and acts(out, "go=tools:global"))
+check("tasks run in one click", acts(out, "task.run=build"))
+check("its tools are listed", has_text(out, "jq") and has_text(out, "Missing"))
+check("it can stay on a folder", acts(out, "folder.stay") and acts(out, "folder.follow"))
+S.filters.home = "bui"
+out = render(S, "home search")
+check("the search finds tasks", acts(out, "task.open=build") and not has_text(out, "multi"))
+S.filters.home = "jq"
+out = render(S, "home search tools")
+check("and tools", has_text(out, "jq") and not acts(out, "task.open=build"))
+S.filters.home = "zzz"
+check("and says when nothing matches", has_text(render(S, "home no hits"), "Nothing matches"))
+S.filters.home = ""
 
 Lib.section("tools")
+Store.dispatch(S, "go", "tools:")
+settled(S)
 out = render(S, "tools merged")
-check("tool row text", has_text(out, "jq"))
-check("Missing badge", has_text(out, "Missing"))
-check("install shortcut", table.find(out.acts, "install.missing") ~= nil)
-check("scope buttons", table.find(out.acts, "scope=global") and table.find(out.acts, "scope=local"))
-check("every button has a stable role", #out.roles > 5)
-local row = Store.tool_rows(S).requested[1]
+check("missing ones come with an action", acts(out, "install.missing") and has_text(out, "Missing"))
+check("views and scopes", acts(out, "view=updates") and acts(out, "view=missing") and acts(out, "scope=global") and acts(out, "scope=local") and acts(out, "scope=merged"))
+check("the global version it replaces", has_text(out, "instead of the global 1.6"))
+local row
+for _, r in Store.rows(S, "merged") do if r.tool == "jq" then row = r end end
 Store.dispatch(S, "select", row.id)
 out = render(S, "tools selected")
-check("details show actions", table.find(out.acts, "install.missing") ~= nil and has_text(out, "Config"))
-for _, scope in { "global", "local" } do
+check("details show where it comes from", has_text(out, "Config") and acts(out, "install.one=" .. row.id) and acts(out, "remove.open=" .. row.id))
+for scope, words in { ["local"] = "Only this folder", global = "Only the global config" } do
 	Store.dispatch(S, "scope", scope)
-	settled(S, { scope, "config", "global" })
-	local o = render(S, "tools " .. scope)
-	if scope == "local" then
-		check("Local names the folder", has_text(o, proj))
-		local want = Model.path_key(proj .. "/mise.toml", S.windows)
-		check("Local names the config file it reads", (function() for _, t in o.text do if string.find(t, "mise.toml") and Model.path_key(t, S.windows) == want then return true end end return false end)(), table.concat(o.text, " | "))
-		check("Local says global is not included", has_text(o, "Not included"))
-		check("rows say where the request lives", has_text(o, "mise.toml in this folder"))
-	else
-		check("Global names its config", has_text(o, "Global config"))
-		check("Global says it applies everywhere", has_text(o, "every folder"))
-	end
+	settled(S)
+	out = render(S, "tools " .. scope)
+	check(scope .. " says what it covers", has_text(out, words))
+	eq(scope .. ": shfmt is global only", has_text(out, "shfmt"), scope == "global")
 end
 Store.dispatch(S, "scope", "merged")
-Store.dispatch(S, "status_filter", "missing")
-check("status filter keeps missing", has_text(render(S, "filter"), "jq"))
-Store.dispatch(S, "status_filter", "missing")
+S.filters.tools = "nothing-like-this"
+check("a search without matches", has_text(render(S, "tools no match"), "No tool matches"))
+S.filters.tools = ""
 
-Lib.section("dialogs")
+Lib.section("dialogs of the tools")
 Store.dispatch(S, "add")
-out = render(S, "add")
-check("add dialog", out.dialog and out.dialog.title == "Add a tool" and out.dialog.fields.f_add)
-Store.submit(S, { f_add = "jq@1.6" })
-out = render(S, "plan review")
-check("plan dialog shows the command", out.dialog and has_text({ text = out.dialog.text }, "use") and table.find(out.dialog.acts, "plan.run"))
-Shim.wait_for(function() return S.dialog.dry and S.dialog.dry.status ~= "loading" end, 30)
-out = render(S, "plan with dry run")
-check("preview section", has_text(out, "PREVIEW"))
+Shim.wait_for(function() return Store.data(S, "registry") ~= nil end, 30)
+out = render(S, "add", { f_add = "ripgr" })
+eq("add dialog", out.dialog.title, "Add a tool")
+check("names from the registry", acts(out.dialog, "add.pick=ripgrep"), table.concat(out.dialog.acts, " "))
+check("the command as it will run", has_text(out.dialog, "use ripgr"))
 Store.dispatch(S, "dialog.close")
 Store.dispatch(S, "remove.open", row.id)
 out = render(S, "remove")
-check("remove choices", table.find(out.dialog.acts, "remove.config") ~= nil and table.find(out.dialog.acts, "remove.uninstall") ~= nil)
+check("a missing tool can only leave the config", acts(out.dialog, "remove.config") and not acts(out.dialog, "remove.uninstall"))
+Store.dispatch(S, "remove.config")
+out = render(S, "plan")
+check("the plan shows its command and can go back", has_text(out.dialog, "unuse") and acts(out.dialog, "plan.run") and acts(out.dialog, "plan.back"))
 Store.dispatch(S, "dialog.close")
+S.ds.outdated_merged = { status = "ok", value = Model.parse_outdated({
+	shfmt = { name = "shfmt", requested = "3.10.0", current = "3.10.0", latest = "3.12.0", source = { path = w.env.MISE_GLOBAL_CONFIG_FILE } },
+}) }
+for _, r in Store.data(S, "current") do if r.tool == "shfmt" then r.installed = true end end
 Store.dispatch(S, "upgrade.review")
 out = render(S, "upgrade")
-check("upgrade dialog", out.dialog and out.dialog.title == "Upgrade tools")
+check("offers what is newer, under where it is asked for", has_text(out.dialog, "3.12.0") and acts(out.dialog, "upgrade.pick=shfmt") and acts(out.dialog, "upgrade.group=global"))
+check("all picked, with the command", has_text(out.dialog, "Upgrade 1") and has_text(out.dialog, "upgrade shfmt"))
+Store.dispatch(S, "upgrade.pick", "shfmt")
+out = render(S, "upgrade nothing picked")
+check("nothing picked cannot run", has_text(out.dialog, "Pick at least one tool"))
 Store.dispatch(S, "dialog.close")
+out = render(S, "tools with an update")
+check("the update shows both versions", has_text(out, "3.12.0") and acts(out, "upgrade.review=@global"))
 
 Lib.section("tasks")
 Store.dispatch(S, "tab", "tasks")
-settled(S, { "tasks" })
+settled(S)
 out = render(S, "tasks")
-check("lists both", has_text(out, "build") and has_text(out, "multi"))
-check("New task button", table.find(out.acts, "task.new") ~= nil)
+check("lists them", has_text(out, "build") and has_text(out, "multi"))
+check("a prefix three tasks share is a filter", acts(out, "task.filter=check") and acts(out, "task.filter=local"))
+check("new task", acts(out, "task.new"))
+check("the first one is open below, ready to run", out.inputs.f_args == true and acts(out, "task.submit"))
 Store.dispatch(S, "task.select", "build")
 out = render(S, "task selected")
-check("shows the source", has_text(out, "[tasks.build]") and has_text(out, 'description = "Build the app"'))
-check("edit, delete and open-source actions", table.find(out.acts, "task.edit=build") and table.find(out.acts, "task.delete=build"))
+check("shows the source", has_text(out, "[tasks.build]") and has_text(out, '"Build the app"'))
+check("edit, delete and open", acts(out, "task.edit=build") and acts(out, "task.delete=build"))
 Store.dispatch(S, "task.select", "multi")
-out = render(S, "multi selected")
-check("multi-line source shown", has_text(out, '"a",'))
+check("multi-line source shown", has_text(render(S, "multi selected"), '"a",'))
+Store.dispatch(S, "task.close")
+check("it can be closed", not render(S, "inspector closed").inputs.f_args)
+Store.dispatch(S, "task.filter", "check")
+check("the filter holds", not has_text(render(S, "tasks filtered"), "multi"))
+Store.dispatch(S, "task.filter", "all")
+Shim.kv["mise.taskRuns"] = { [Store.project_key(proj)] = { build = { state = "failed", at = os.time() - 7200, status = 1, took_ms = 1500 }, multi = { state = "running", at = os.time() } } }
+Store.dispatch(S, "task.select", "build")
+out = render(S, "tasks with runs")
+check("how the last run ended", has_text(out, "Failed") and has_text(out, "Running") and has_text(out, "Failed 2 h ago, 1.5 s"), table.concat(out.text, " | "))
+Shim.kv["mise.taskRuns"] = nil
 Store.dispatch(S, "task.new")
 out = render(S, "task form create")
 check("create form fields", out.dialog.fields.f_t_name and out.dialog.fields.f_t_run and out.dialog.fields.f_t_description and out.dialog.fields.f_t_depends)
-check("the command asks for a multi-line editor", out.dialog.rows.f_t_run ~= nil and out.dialog.rows.f_t_run > 2, (function() local k = {} for key in out.dialog.rows do table.insert(k, key .. "=" .. tostring(out.dialog.rows[key])) end return table.concat(k, ",") end)())
-check("single-line keys stay single-line", out.dialog.rows.f_t_depends == nil and out.dialog.rows.f_t_name == nil)
+check("a command may take several lines, a name may not", View.MULTILINE.f_t_run ~= nil and View.MULTILINE.f_t_name == nil)
 check("advanced fields hidden until asked", not out.dialog.fields.f_t_dir)
 Store.dispatch(S, "taskform.adv")
 Store.dispatch(S, "taskform.source")
 out = render(S, "task form advanced + source")
 check("advanced fields shown", out.dialog.fields.f_t_dir and out.dialog.fields.f_t_sources and out.dialog.fields.f_t_shell)
-check("source preview shows a header", has_text(out, "[tasks.name]"))
+check("source preview shows a header", has_text(out.dialog, "[tasks.name]"))
 Store.dispatch(S, "dialog.close")
 Store.dispatch(S, "task.edit", "multi")
 out = render(S, "task form locked")
-check("locked run is not a field", not out.dialog.fields.f_t_run and has_text(out, "multi-line value"))
+check("locked run is not a field", not out.dialog.fields.f_t_run and has_text(out.dialog, "multi-line value"))
 Store.dispatch(S, "dialog.close")
-Store.dispatch(S, "task.open", "build")
-out = render(S, "task run dialog")
-check("run dialog has args field", out.dialog.fields.f_args)
-Store.dispatch(S, "dialog.close")
+
+Lib.section("what runs now, on every screen")
+Shim.kv["mise.jobs"] = {
+	{ id = "a", kind = "fetch", op = "upgrade", title = "Upgrade node", command = "mise upgrade node", state = "running", pane = 5, at = os.time() },
+	{ id = "b", kind = "delete", op = "prune", title = "Prune unused versions", command = "mise prune", state = "waiting", at = os.time() },
+	{ id = "c", kind = "run", op = "run", title = "build", command = "mise run build", state = "failed", status = 3, pane = 6, at = os.time() },
+}
+for _, tab in { "home", "tools", "tasks", "activity" } do
+	Store.dispatch(S, "tab", tab)
+	out = render(S, tab .. " with jobs")
+	check(tab .. ": running, waiting and failed", acts(out, "job.show=a") and acts(out, "job.stop=a") and acts(out, "job.dismiss=b") and acts(out, "job.dismiss=c") and has_text(out, "waits for Upgrade node") and has_text(out, "build failed (exit 3)"))
+end
+Shim.kv["mise.jobs"] = nil
 
 Lib.section("the drift banner can be hidden until what it reports changes")
 S.drift = { { name = "MISE_INSTALLS_DIR", saved = "<saved>", live = nil } }
-out = render(S, "drift shown")
-check("banner shown", has_text(out, "Environment differs"))
+check("banner shown", has_text(render(S, "drift shown"), "Environment differs"))
 Store.dispatch(S, "drift.hide")
-out = render(S, "drift hidden")
-check("hide is remembered and silences this report", not has_text(out, "Environment differs"))
+check("hide is remembered and silences this report", not has_text(render(S, "drift hidden"), "Environment differs"))
 S.drift = { { name = "MISE_INSTALLS_DIR", saved = "<other>", live = nil } }
-out = render(S, "drift changed")
-check("a different report comes back", has_text(out, "Environment differs"))
+check("a different report comes back", has_text(render(S, "drift changed"), "Environment differs"))
 S.drift = {}
 Shim.tern.kv.set("mise.driftHidden", nil)
 
-Lib.section("more tabs")
-for _, tab in { "overview", "config", "activity", "settings" } do
-	Store.dispatch(S, "tab", tab)
-	settled(S, Store.needs(S))
-	out = render(S, tab)
-	if tab == "overview" then
-		check("overview shows folders", has_text(out, "FOLDERS"))
-		Store.dispatch(S, "doctor.run")
-		settled(S, { "doctor" })
-		out = render(S, "overview after doctor")
-		check("doctor result shown", has_text(out, "HEALTH"))
-	elseif tab == "settings" then
-		check("widget options", table.find(out.acts, "widget.mode=mixed") and table.find(out.acts, "widget.show=tools"))
-		check("settings rows", has_text(out, "upgrade.prune_after"))
-		Store.dispatch(S, "setting.edit", "minimum_release_age")
-		out = render(S, "setting dialog")
-		check("setting dialog", out.dialog and out.dialog.fields.f_value)
-		Store.dispatch(S, "dialog.close")
+Lib.section("the other screens")
+Store.dispatch(S, "tab", "overview")
+settled(S)
+Store.dispatch(S, "doctor.run")
+Shim.wait_for(function() return Store.state(S, "doctor").status ~= "loading" end, 60)
+out = render(S, "overview")
+check("about shows version, folders and health", has_text(out, "Version") and has_text(out, "Folders") and has_text(out, "Activated in a shell"))
+Store.dispatch(S, "tab", "config")
+settled(S)
+check("config files", has_text(render(S, "config"), "mise.toml"))
+S.history = { { id = "1", at = os.time(), op = "run", title = "build", args = { "run", "build" }, argv = "mise run build", cwd = proj, status = "failed", exit = 2, took_ms = 900 } }
+Store.dispatch(S, "tab", "activity")
+Store.dispatch(S, "select", "h:1")
+out = render(S, "activity")
+check("an entry opens with its command and can run again", has_text(out, "mise run build") and acts(out, "history.again=1") and has_text(out, "Failed"))
+Store.dispatch(S, "tab", "settings")
+for _, tab in { "bar", "run", "mise" } do
+	Store.dispatch(S, "settings.tab", tab)
+	settled(S)
+	out = render(S, "settings " .. tab)
+	if tab == "bar" then
+		for _, act in { "option=mode:global", "option=mode:mixed", "option=show:tools", "option=layout:combined", "option=layout:widgets", "option=updates:off", "option=tasks:all", "option=job:off", "option=missing:off" } do
+			check("offers " .. act, acts(out, act))
+		end
+		check("shows the bar as it is", table.find(out.roles, "mise.preview") ~= nil and has_text(out, "1 local"), table.concat(out.text, " | "))
+	elseif tab == "run" then
+		check("offers where and how often", acts(out, "option=runin:panel") and acts(out, "option=opens:tab") and acts(out, "option=every:1h"))
+	else
+		check("settings rows", has_text(out, "upgrade.prune_after") and acts(out, "setting.edit=minimum_release_age"))
 	end
 end
+Store.dispatch(S, "option", "mode:global")
+eq("a choice is saved", Shim.kv["mise.widgetMode"], "global")
+Store.dispatch(S, "option", "mode:bogus")
+eq("one nobody offers is not", Shim.kv["mise.widgetMode"], "global")
+Shim.kv["mise.widgetMode"] = nil
+Store.dispatch(S, "setting.edit", "minimum_release_age")
+check("setting dialog", render(S, "setting dialog").dialog.fields.f_value)
+Store.dispatch(S, "dialog.close")
 
 Lib.section("mise missing")
 Cli.exe = nil
 local S2 = Store.new({ redraw = function() end, effect = function() end })
 S2.setup = { status = "missing", info = { steps = { { label = "PATH", result = "not found" } } } }
+for _, tab in Store.TABS do
+	S2.tab = tab
+	out = render(S2, "missing " .. tab)
+end
+S2.tab = "home"
 out = render(S2, "missing")
-check("explains and offers to choose", has_text(out, "mise was not found") and table.find(out.acts, "exe.choose") ~= nil)
+check("explains and offers to choose", has_text(out, "mise was not found") and acts(out, "exe.choose"))
 
 Shim.settle(30)
 w.cleanup()

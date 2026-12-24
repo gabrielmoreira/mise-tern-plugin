@@ -1,0 +1,19 @@
+/* Global sheet. Tern mounts a status-bar popover bare in the window's corner, and cannot tell a plugin where its segment
+   sits, so the card stands where the bar starts: at the window's left edge, or past the sidebar of vertical tabs. */
+.dv:has(> [data-role='mise.popup']) {
+	--bar: 0px;
+	position: fixed;
+	left: calc(var(--bar) * var(--tn-zoom, 1) + 12px);
+	bottom: 36px;
+	z-index: 50;
+	width: min(400px, calc(100vw - var(--bar) * var(--tn-zoom, 1) - 24px));
+	height: auto;
+	max-height: min(70vh, 720px);
+	border-radius: 12px;
+	box-shadow: 0 0 0 1px var(--l2), 0 14px 40px rgb(0 0 0 / 36%);
+	overflow: hidden;
+}
+html.tabs-v .dv:has(> [data-role='mise.popup']) { --bar: var(--vt-room, 0px); }
+html.lay-rail.tabs-h .dv:has(> [data-role='mise.popup']) { --bar: var(--rail-w, 0px); }
+/* The pointer is still on the segment: Tern's own card of all segments would show behind this one. */
+html:has([data-role='mise.popup']) #widgetbar .wgc { display: none; }

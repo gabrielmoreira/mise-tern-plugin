@@ -39,13 +39,19 @@ local function dry_of(argv: { string }, supported: boolean?): any
 	return { argv = with_dry(argv, "--dry-run") }
 end
 
+-- "Upgrade node" for one tool, "Upgrade 3 tools" for more.
+local function titled(verb: string, tools: { string }): string
+	if #tools ~= 1 then return verb .. " " .. #tools .. " tools" end
+	return verb .. " " .. (string.match(tools[1], "([^:/]+)$") or tools[1])
+end
+
 -- Install what the configs here request but is not installed yet, or the named requests.
 function Plan.install(cwd: string, tools: { string }?, caps: any): any
 	local argv = { "install" }
 	for _, t in tools or {} do table.insert(argv, t) end
 	return {
 		id = "install", verb = "Install", cwd = cwd, argv = argv,
-		title = if tools and #tools > 0 then ("Install " .. table.concat(tools, ", ")) else "Install missing tools",
+		title = if tools and #tools > 0 then titled("Install", tools) else "Install missing tools",
 		effects = {
 			"Downloads and installs into mise's install directory.",
 			"Does not change any config file.",
@@ -91,7 +97,6 @@ function Plan.upgrade(cwd: string, tools: { string }, opts: any, caps: any): any
 		table.insert(argv, opts.min_age)
 	end
 	for _, t in tools do table.insert(argv, t) end
-	local n = #tools
 	local effects = {
 		"Installs the newer version of each selected tool.",
 		if opts.bump then "Rewrites the requested versions in the config files that declare them." else "Keeps each request as written; only the installed version moves.",
@@ -104,7 +109,7 @@ function Plan.upgrade(cwd: string, tools: { string }, opts: any, caps: any): any
 	if opts.min_age then table.insert(effects, "Uses a release age of " .. opts.min_age .. " for this run only; no setting is written.") end
 	return {
 		id = "upgrade", verb = "Upgrade", cwd = cwd, argv = argv,
-		title = "Upgrade " .. tostring(n) .. (if n == 1 then " tool" else " tools"),
+		title = titled("Upgrade", tools),
 		effects = effects,
 		where = { { "Folder", cwd }, { "Tools", table.concat(tools, ", ") } },
 		dry = dry_of(argv, caps and caps.upgrade_dry_run),

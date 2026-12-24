@@ -208,101 +208,55 @@ function Model.same_path(a: string?, b: string?, windows: boolean): boolean
 	return Model.path_key(a, windows) == Model.path_key(b, windows)
 end
 
--- Which scope a config path belongs to, judged from the scope reads themselves (never from computed locations).
-local function source_chip(path: string?, global_paths: { [string]: boolean }, cwd: string?, windows: boolean): string
-	if not path then return "env" end
-	if global_paths[Model.path_key(path, windows)] then return "global" end
-	if cwd and Model.same_path(Model.dirname(path), cwd, windows) then return "local" end
-	return "parent dir"
+-- "npm:@scope/tool" as its short name and where it comes from: "tool", "npm:@scope". Registry tools have no second part.
+function Model.split_tool(tool: string): (string, string)
+	local by, name = string.match(tool, "^(.*)[/:]([^/:]+)$")
+	return name or tool, by or ""
 end
 
-local key_of = Model.path_key
-
--- Rows for one scope. `scope_records` are what the scope's read returned; `all_records` the plain `ls --json`
--- (installed + requested). `outdated` is a map from parse_outdated, or nil when not checked.
--- Returns { requested = {...}, also = {...} }, each row:
---   { id, tool, version, requested, installed, active, source_path, install_path, badges = {{text,tone}}, status = {text,tone} }
-function Model.rows(scope_records: { any }, all_records: { any }, outdated: { [string]: any }?, opts: { [string]: any }?): any
-	opts = opts or {}
-	local requested, also = {}, {}
-	local seen = {}
-	for _, r in scope_records do
+-- Rows for one scope. `records` are what the scope's read returned; `all` the plain `ls --json` (installed + requested);
+-- `outdated` a map from parse_outdated, or nil when not checked; `global` the global read, which tells this folder's
+-- requests from the global ones. Returns the rows and the installed versions nothing here asks for. A row is a record plus
+-- { id, name, by, state = "missing"|"update"|"ready"|"unused", update_to?, bump_to?, here, global_request? }.
+function Model.rows(records: { any }, all: { any }, outdated: { [string]: any }?, global: { any }?, windows: boolean): ({ any }, { any })
+	local rows, unused, seen = {}, {}, {}
+	local requests, paths = {}, {}
+	for _, r in global or {} do
+		requests[r.tool] = r.requested or r.version
+		if r.source_path then paths[Model.path_key(r.source_path, windows)] = true end
+	end
+	local function row_of(r, state: string, where: string)
 		local row = table.clone(r)
-		row.id = r.tool .. "@" .. r.version .. "|" .. (r.source_path or "")
-		row.badges = {}
+		row.id = r.tool .. "@" .. r.version .. "|" .. where
+		row.name, row.by = Model.split_tool(r.tool)
+		row.state = state
+		return row
+	end
+	for _, r in records do
 		local o = outdated and outdated[r.tool]
-		if not r.installed then
-			row.status = { text = "Missing", tone = "warn", rank = 1 }
-		elseif o and o.update and (o.current == r.version or o.current == nil) then
-			row.status = { text = "Update", tone = "accent", rank = 2 }
-			row.update_to = o.latest
-		elseif r.active then
-			row.status = { text = "Active", tone = "ok", rank = 4 }
-		else
-			row.status = { text = "Installed", tone = "muted", rank = 5 }
-		end
+		local update = o and o.update and (o.current == r.version or o.current == nil)
+		local row = row_of(r, if not r.installed then "missing" elseif update then "update" else "ready", r.source_path or "")
+		if row.state == "update" then row.update_to = o.latest end
 		if o and o.bump and o.bump ~= r.version then row.bump_to = o.bump end
-		table.insert(requested, row)
+		row.here = r.source_path ~= nil and not paths[Model.path_key(r.source_path, windows)]
+		if row.here and requests[r.tool] ~= (r.requested or r.version) then row.global_request = requests[r.tool] end
+		table.insert(rows, row)
 		seen[r.tool .. "@" .. r.version] = true
 	end
-	for _, r in all_records do
-		if not seen[r.tool .. "@" .. r.version] and r.installed then
-			local row = table.clone(r)
-			row.id = r.tool .. "@" .. r.version .. "|installed"
-			row.badges = {}
-			row.status = { text = "Not active here", tone = "muted", rank = 6 }
-			row.not_requested = true
-			table.insert(also, row)
-		end
+	for _, r in all do
+		if r.installed and not seen[r.tool .. "@" .. r.version] then table.insert(unused, row_of(r, "unused", "installed")) end
 	end
-	return { requested = requested, also = also }
-end
-
--- Merged annotations: join the effective list with the global and local reads, naming who won.
-function Model.merge(current: { any }, global: { any }?, localr: { any }?, cwd: string?, windows: boolean): { any }
-	local gmap, lmap, gpaths = {}, {}, {}
-	for _, r in global or {} do
-		gmap[r.tool] = r
-		if r.source_path then gpaths[key_of(r.source_path, windows)] = true end
-	end
-	for _, r in localr or {} do lmap[r.tool] = r end
-	local rows = {}
-	for _, r in current do
-		local row = table.clone(r)
-		local g, l = gmap[r.tool], lmap[r.tool]
-		row.global_request = g and (g.requested or g.version)
-		row.local_request = l and (l.requested or l.version)
-		row.winner = source_chip(r.source_path, gpaths, cwd, windows)
-		row.merge_badges = {}
-		if g and l then
-			if (g.requested or g.version) ~= (l.requested or l.version) then
-				table.insert(row.merge_badges, { text = "override", tone = "accent" })
-			else
-				table.insert(row.merge_badges, { text = "same as global", tone = "muted" })
-			end
-		end
-		table.insert(rows, row)
-	end
-	return rows
+	return rows, unused
 end
 
 -- Case-insensitive substring over the fields people type from.
 function Model.matches(row: any, query: string): boolean
 	if query == "" then return true end
 	local q = string.lower(query)
-	for _, f in { row.tool, row.name, row.version, row.requested, row.description, row.source_path } do
+	for _, f in { row.tool, row.name, row.version, row.description } do
 		if f and string.find(string.lower(f), q, 1, true) then return true end
 	end
 	return false
-end
-
--- A short human line for the widget and status: counts from a cwd's current records.
-function Model.summary(current: { any }): { [string]: any }
-	local missing, installed = 0, 0
-	for _, r in current do
-		if not r.installed then missing += 1 else installed += 1 end
-	end
-	return { requested = #current, installed = installed, missing = missing }
 end
 
 -- "node 24.1 · py 3.13 +3": first `limit` tools by name, then a count.
@@ -326,61 +280,179 @@ function Model.widget_text(current: { any }, limit: number): string
 	return text
 end
 
-Model.WIDGET_MODES = { "local", "global", "mixed", "merged" }
-Model.WIDGET_SHOWS = { "counters", "tools" }
+-- Jobs -------------------------------------------------------------------------------------------------------------
+-- Every change and task run is a job. Measured on mise 2026.12.12: installs and upgrades side by side are safe, two
+-- commands that write the same config lose edits without an error, and a removal must not overlap an install.
 
-local function counts(list: { any }?, updates: number?): any
-	local missing = 0
-	for _, r in list or {} do
-		if not r.installed then missing += 1 end
-	end
-	return { tools = #(list or {}), missing = missing, updates = updates or 0 }
+local KIND_OF = { install = "fetch", upgrade = "fetch", uninstall = "delete", prune = "delete", run = "run" }
+
+-- "run" | "fetch" | "write" | "delete": what a command does, which decides what may run beside it.
+function Model.job_kind(op: string, bump: boolean?): string
+	return if op == "upgrade" and bump then "write" else KIND_OF[op] or "write"
 end
 
-local function count_text(label: string, c: any): string
-	local out = tostring(c.tools) .. " " .. label
-	if c.missing > 0 then out ..= " · " .. tostring(c.missing) .. " missing" end
-	if c.updates > 0 then out ..= " · " .. tostring(c.updates) .. (if c.updates == 1 then " update" else " updates") end
+local CLASH = {
+	run = {}, fetch = { delete = true }, write = { write = true, delete = true }, delete = { fetch = true, write = true, delete = true },
+}
+local ACTIVE = { waiting = true, starting = true, running = true }
+
+function Model.job_active(job: any): boolean
+	return ACTIVE[job.state] == true
+end
+
+-- The first of `jobs` that a new job of this kind has to wait for, or nil.
+function Model.conflict(kind: string, jobs: { any }): any
+	for _, job in jobs do
+		if ACTIVE[job.state] and CLASH[kind][job.kind] then return job end
+	end
+	return nil
+end
+
+-- The status bar ---------------------------------------------------------------------------------------------------
+-- One fixed segment (what the folder asks for) and up to four that exist only while they have something to say.
+
+-- kv key and accepted values of every choice; the first value is the default.
+Model.BAR = {
+	mode = { key = "mise.widgetMode", values = { "local", "global", "mixed", "merged" } },
+	show = { key = "mise.widgetShow", values = { "counters", "tools" } },
+	layout = { key = "mise.barLayout", values = { "separate", "combined", "widgets" } },
+	missing = { key = "mise.barMissing", values = { "on", "off" } },
+	updates = { key = "mise.barUpdates", values = { "all", "on", "off" } },
+	tasks = { key = "mise.barTasks", values = { "folder", "all", "off" } },
+	job = { key = "mise.barJob", values = { "on", "off" } },
+	every = { key = "mise.updateEvery", values = { "6h", "off", "1h", "24h" } },
+	runin = { key = "mise.runIn", values = { "terminal", "panel" } },
+	opens = { key = "mise.terminalOpens", values = { "below", "tab" } },
+}
+Model.SEGMENTS = { "main", "jobs", "missing", "updates", "tasks" }
+
+-- The chosen value of one option, or its default when nothing valid is saved.
+function Model.option(name: string, get: (string) -> any): string
+	local def = Model.BAR[name]
+	local v = get(def.key)
+	return if table.find(def.values, v) then v else def.values[1]
+end
+
+function Model.bar_options(get: (string) -> any): { [string]: string }
+	local out = {}
+	for name in Model.BAR do out[name] = Model.option(name, get) end
 	return out
 end
 
--- The widget and status text. `snap` is the folder's snapshot { merged, localtools, updates = {merged, ["local"]} },
--- `gsnap` the global one { tools, updates }. Both may be nil while reading.
--- Returns { text, tone, title, ready }.
-function Model.widget_view(snap: any, gsnap: any, mode: string, show: string): any
-	local lc = snap and snap.localtools and counts(snap.localtools, snap.updates and snap.updates["local"])
-	local mc = snap and snap.merged and counts(snap.merged, snap.updates and snap.updates.merged)
-	local gc = gsnap and gsnap.tools and counts(gsnap.tools, gsnap.updates)
-	local lines = {}
-	if lc then table.insert(lines, "Local: " .. count_text("tools", lc)) end
-	if gc then table.insert(lines, "Global: " .. count_text("tools", gc)) end
-	if mc then table.insert(lines, "Merged: " .. count_text("tools", mc)) end
-	local title = table.concat(lines, "\n")
-	local primary, list, text
-	if mode == "global" then
-		primary, list = gc, gsnap and gsnap.tools
-		if gc then text = if show == "tools" then Model.widget_text(list, 2) else count_text("global", gc) end
-	elseif mode == "merged" then
-		primary, list = mc, snap and snap.merged
-		if mc then text = if show == "tools" then Model.widget_text(list, 2) else count_text("active", mc) end
-	elseif mode == "mixed" then
-		primary = mc or lc
-		if lc and gc then
-			text = if show == "tools" then Model.widget_text(snap.localtools, 2) .. " · " .. tostring(gc.tools) .. " global"
-				else tostring(lc.tools) .. " local · " .. tostring(gc.tools) .. " global"
-			local c = counts(snap.merged or snap.localtools, 0)
-			if lc.missing > 0 then text ..= " · " .. tostring(lc.missing) .. " missing" end
-			local u = (lc.updates or 0)
-			if u > 0 then text ..= " · " .. tostring(u) .. (if u == 1 then " update" else " updates") end
-			primary = lc
-		end
-	else
-		primary, list = lc, snap and snap.localtools
-		if lc then text = if show == "tools" then Model.widget_text(list, 2) else count_text("local", lc) end
+local function plural(n: number, one: string, many: string?): string
+	return tostring(n) .. " " .. (if n == 1 then one else many or one .. "s")
+end
+Model.plural = plural
+
+-- Tools of a parse_outdated map that have a newer version: { tool, from, to }, sorted by name.
+function Model.update_list(map: { [string]: any }?): { any }
+	local out = {}
+	for _, e in map or {} do
+		if e.update then table.insert(out, { tool = e.tool, from = e.current, to = e.latest }) end
 	end
-	if not text or not primary then return { text = "mise", tone = "muted", title = "mise: reading…", ready = false } end
-	local tone = if primary.missing > 0 then "warning" elseif primary.updates > 0 then "accent" else nil
-	return { text = text, tone = tone, title = title, ready = true }
+	table.sort(out, function(x, y) return x.tool < y.tool end)
+	return out
+end
+
+-- The tools of `merged` that a config of the folder asks for: those no global config holds. nil until both lists are read.
+function Model.local_tools(merged: { any }?, global: { any }?, windows: boolean): { any }?
+	if not merged or not global then return nil end
+	local paths, out = {}, {}
+	for _, r in global do if r.source_path then paths[Model.path_key(r.source_path, windows)] = true end end
+	for _, r in merged do
+		if r.source_path and not paths[Model.path_key(r.source_path, windows)] then table.insert(out, r) end
+	end
+	return out
+end
+
+-- What the bar says about a folder. `snap` is its snapshot { merged, outdated, tasks }, `gsnap` the global one
+-- { tools, outdated }; both may be nil or partial while they are read. Returns { ready, segments = { { id, text, icon, tone } },
+-- lists = { missing, updates, tasks, jobs } }. Segments that have nothing to say are absent; "main" always is there.
+function Model.bar(snap: any, gsnap: any, jobs: { any }, o: { [string]: string }, windows: boolean): any
+	local mc, gc = snap and snap.merged, gsnap and gsnap.tools
+	local lc = Model.local_tools(mc, gc, windows)
+	local list = if o.mode == "global" then gc elseif o.mode == "local" then lc else mc
+	local missing, updates, tasks = {}, {}, {}
+	for _, r in list or {} do if not r.installed then table.insert(missing, r) end end
+	local source = snap and snap.outdated
+	if o.updates == "on" and o.mode == "global" then source = gsnap and gsnap.outdated end
+	local here, version = {}, {}
+	for _, r in lc or {} do here[r.tool] = true end
+	for _, r in (if source == (snap and snap.outdated) then mc else gc) or {} do version[r.tool] = r.version end
+	for _, u in source or {} do
+		-- The lists are read more often than the updates: one whose tool moved on since is done.
+		local done = u.from ~= nil and version[u.tool] ~= nil and version[u.tool] ~= u.from
+		if not done and (o.updates == "all" or o.mode ~= "local" or here[u.tool]) then table.insert(updates, u) end
+	end
+	for _, t in (snap and snap.tasks) or {} do
+		if o.tasks == "all" or not t.global then table.insert(tasks, t) end
+	end
+
+	local text
+	if list == nil then text = "mise"
+	elseif o.show == "tools" then text = Model.widget_text(list, 2)
+	elseif o.mode == "mixed" then
+		text = if lc and gc then #lc .. " local, " .. #gc .. " global" else plural(#list, "tool")
+	elseif o.mode == "merged" then text = plural(#list, "tool")
+	else text = #list .. " " .. o.mode end
+
+	local out = {
+		ready = list ~= nil, lists = { missing = missing, updates = updates, tasks = tasks, jobs = jobs },
+		segments = { { id = "main", text = text, icon = "package", tone = if list == nil then "muted" else nil } },
+	}
+	local function add(id: string, words: string, icon: string, tone: string?)
+		table.insert(out.segments, { id = id, text = words, icon = icon, tone = tone })
+	end
+	local active, failed = {}, {}
+	for _, job in jobs do table.insert(if ACTIVE[job.state] then active else failed, job) end
+	if o.job == "on" then
+		if #failed > 0 then add("jobs", if #failed == 1 then failed[1].title .. " failed" else #failed .. " failed", "warn", "error")
+		elseif #active > 0 then add("jobs", if #active == 1 then active[1].title else #active .. " running", "terminal", "accent") end
+	end
+	if o.missing == "on" and #missing > 0 then add("missing", #missing .. " missing", "download", "warning") end
+	if o.updates ~= "off" and #updates > 0 then add("updates", plural(#updates, "update"), "arrow-up", "accent") end
+	if o.tasks ~= "off" and #tasks > 0 then add("tasks", plural(#tasks, "task"), "play") end
+	return out
+end
+
+-- One command line for a pane's shell. `program` is what Tern says runs there ("pwsh", "cmd", "nu", "bash"...); an unknown
+-- one gets the family the system starts by default.
+function Model.shell_line(program: string?, argv: { string }, windows: boolean): string
+	local name = string.gsub(string.lower(program or ""), "%.exe$", "")
+	local family = if name == "pwsh" or name == "powershell" then "pwsh" elseif name == "cmd" or name == "nu" then name
+		elseif name == "bash" or name == "zsh" or name == "fish" or name == "sh" or name == "dash" then "posix"
+		elseif windows then "pwsh" else "posix"
+	local words = {}
+	for i, arg in argv do
+		local plain = arg ~= "" and string.sub(arg, 1, 1) ~= "@" and not string.find(arg, if family == "posix" then "[^%w%-%._/:=@%%+,]" else "[^%w%-%._/\\:=@+]")
+		local word = arg
+		if not plain then
+			if family == "cmd" then word = '"' .. string.gsub(arg, '"', '""') .. '"'
+			elseif family == "pwsh" then word = "'" .. string.gsub(arg, "'", "''") .. "'"
+			elseif family == "nu" then word = '"' .. string.gsub(string.gsub(arg, "\\", "\\\\"), '"', '\\"') .. '"'
+			else word = "'" .. string.gsub(arg, "'", "'\\''") .. "'" end
+			if i == 1 and family == "pwsh" then word = "& " .. word elseif i == 1 and family == "nu" then word = "^" .. word end
+		end
+		table.insert(words, word)
+	end
+	return table.concat(words, " ")
+end
+
+-- Exit codes of a command its user stopped with Ctrl+C.
+function Model.interrupted(status: number): boolean
+	return status == 130 or status == 3221225786 or status == -1073741510
+end
+
+-- Whether a command line someone typed may have changed what mise reports (install, use, upgrade, ...).
+local CHANGES = { install = true, i = true, use = true, u = true, upgrade = true, up = true, uninstall = true, unuse = true, rm = true,
+	remove = true, prune = true, trust = true, untrust = true, settings = true, link = true, set = true, unset = true, sync = true, reshim = true }
+function Model.changes_mise(line: string): boolean
+	local rest = string.match(string.lower(line), "mise[%.exe]*['\"]?%s+(.+)$")
+	if not rest then return false end
+	for word in string.gmatch(rest, "[^%s;|&]+") do
+		if string.sub(word, 1, 1) ~= "-" then return CHANGES[word] == true or string.find(rest, "^tasks%s+add") ~= nil end
+	end
+	return false
 end
 
 -- A short stable hash for kv keys (FNV-1a, 32 bit), hex.

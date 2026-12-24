@@ -30,16 +30,16 @@ check("requested + installed is active", by["jq@1.6"] and by["jq@1.6"].active an
 check("missing request is not installed", by["node@26.13.1"] and not by["node@26.13.1"].installed and by["node@26.13.1"].requested == "latest")
 check("sorted by tool then newest first", all[1].tool == "jq" and all[1].version == "1.7.1" and all[2].version == "1.6")
 
-Lib.section("rows: requested vs also installed")
+Lib.section("rows: what is asked for here, and what is only installed")
 local current = Model.parse_ls(fixture("ls-current.out"))
-local groups = Model.rows(current, all, nil)
-local names = {}
-for _, r in groups.requested do names[r.tool] = r.status.text end
-eq("jq requested here is Active", names.jq, "Active")
-eq("node requested here is Missing", names.node, "Missing")
-eq("one also-installed row (jq 1.7.1)", #groups.also, 1)
-eq("also-installed is not active here", groups.also[1].status.text, "Not active here")
-eq("also-installed names the version", groups.also[1].version, "1.7.1")
+local rows, unused = Model.rows(current, all, nil, {}, true)
+local states = {}
+for _, r in rows do states[r.tool] = r.state end
+eq("jq requested here is ready", states.jq, "ready")
+eq("node requested here is missing", states.node, "missing")
+eq("one version nothing here asks for", #unused, 1)
+eq("it is told apart", unused[1].state, "unused")
+eq("and named", unused[1].version, "1.7.1")
 
 Lib.section("outdated")
 local od = Model.parse_outdated(fixture("outdated.out"))
@@ -47,20 +47,23 @@ check("node is listed", od.node ~= nil)
 check("a missing tool is not an Update", od.node.update == false, tostring(od.node.update))
 local synthetic = Model.parse_outdated({ node = { name = "node", requested = "22", current = "22.1.0", latest = "22.3.0", bump = "22", source = { path = "/x/mise.toml" } } })
 check("older installed than latest is an Update", synthetic.node.update == true)
-local withod = Model.rows({ { tool = "node", version = "22.1.0", requested = "22", installed = true, active = true, source_path = "/x/mise.toml" } }, {}, synthetic)
-eq("row carries the Update status", withod.requested[1].status.text, "Update")
-eq("and the target", withod.requested[1].update_to, "22.3.0")
+local function rec(tool, version, path, installed, requested)
+	return { tool = tool, version = version, requested = requested or version, installed = installed ~= false, source_path = path }
+end
+local LOCAL, GLOBAL = "C:\\proj\\mise.toml", "C:\\Users\\x\\.config\\mise\\config.toml"
+local withod = Model.rows({ rec("node", "22.1.0", LOCAL, true, "22") }, {}, synthetic, {}, true)
+eq("row has an update", withod[1].state, "update")
+eq("and its target", withod[1].update_to, "22.3.0")
 
-Lib.section("merge: who won")
-local g = Model.parse_ls({ node = { { version = "20.19.0", requested_version = "20", installed = true, active = true, source = { type = "mise.toml", path = "C:\\Users\\x\\.config\\mise\\config.toml" } } } })
-local l = Model.parse_ls({ node = { { version = "22.1.0", requested_version = "22", installed = true, active = true, source = { type = "mise.toml", path = "C:\\proj\\mise.toml" } } } })
-local m = Model.merge(l, g, l, "C:/proj", true)
-eq("local wins", m[1].winner, "local")
-eq("override badge", m[1].merge_badges[1].text, "override")
-eq("global request annotated", m[1].global_request, "20")
-local m2 = Model.merge(g, g, {}, "C:/proj", true)
-eq("global-only winner chip", m2[1].winner, "global")
-eq("a tool requested in one place carries no merge badge (the source chip says where)", #m2[1].merge_badges, 0)
+Lib.section("rows: the folder's own tools and the global ones")
+local gl = { rec("node", "20.19.0", GLOBAL, true, "20"), rec("fd", "10", GLOBAL) }
+local mixed = Model.rows({ rec("node", "22.1.0", LOCAL, true, "22"), rec("fd", "10", "c:/users/x/.config/mise/config.toml") }, {}, nil, gl, true)
+eq("the folder's request is here", mixed[1].here, true)
+eq("with the global request it replaces", mixed[1].global_request, "20")
+eq("a global tool is not, however its path is spelled", mixed[2].here, false)
+eq("nor does it replace anything", mixed[2].global_request, nil)
+eq("local tools are those no global config holds", #Model.local_tools({ rec("node", "22", LOCAL), rec("fd", "10", GLOBAL) }, gl, true), 1)
+eq("unknown until both lists are read", Model.local_tools({}, nil, true), nil)
 
 Lib.section("tasks and config")
 local tasks = Model.parse_tasks(fixture("tasks-ls.out"))
@@ -83,24 +86,66 @@ eq("two tools then a count", Model.widget_text({ { tool = "node", version = "24.
 eq("backend prefix is shortened", Model.widget_text({ { tool = "aqua:pnpm/pnpm", version = "10" } }, 2), "pnpm 10")
 eq("empty", Model.widget_text({}, 2), "no tools")
 
-Lib.section("widget view: local, global, mixed, merged")
-local function t(tool, installed) return { tool = tool, version = "1", installed = installed } end
-local snap = { localtools = { t("node", true), t("go", false) }, merged = { t("node", true), t("go", false), t("jq", true), t("bat", true) }, updates = { ["local"] = 1, merged = 2 } }
-local gsnap = { tools = { t("jq", true), t("bat", true), t("fd", true) }, updates = 0 }
-local v = Model.widget_view(snap, gsnap, "local", "counters")
-eq("local counters", v.text, "2 local · 1 missing · 1 update")
-eq("missing makes it a warning", v.tone, "warning")
-check("hover lists all three scopes", string.find(v.title, "Local: 2 tools", 1, true) and string.find(v.title, "Global: 3 tools", 1, true) and string.find(v.title, "Merged: 4 tools", 1, true), v.title)
-eq("global counters", Model.widget_view(snap, gsnap, "global", "counters").text, "3 global")
-eq("global tone is clean", Model.widget_view(snap, gsnap, "global", "counters").tone, nil)
-eq("merged counters", Model.widget_view(snap, gsnap, "merged", "counters").text, "4 active · 1 missing · 2 updates")
-eq("mixed counters", Model.widget_view(snap, gsnap, "mixed", "counters").text, "2 local · 3 global · 1 missing · 1 update")
-eq("local tools", Model.widget_view(snap, gsnap, "local", "tools").text, "node 1 · go 1")
-eq("mixed tools", Model.widget_view(snap, gsnap, "mixed", "tools").text, "node 1 · go 1 · 3 global · 1 missing · 1 update")
-check("not ready while reading", Model.widget_view(nil, nil, "local", "counters").ready == false)
-check("global needs the global snapshot", Model.widget_view(snap, nil, "global", "counters").ready == false)
-check("local does not need the global snapshot", Model.widget_view(snap, nil, "local", "counters").ready == true)
-eq("empty project", Model.widget_view({ localtools = {}, merged = {} }, nil, "local", "counters").text, "0 local")
+Lib.section("the status bar")
+local DEFAULTS = Model.bar_options(function() return nil end)
+eq("local counter by default", DEFAULTS.mode, "local")
+eq("updates count the global ones too", DEFAULTS.updates, "all")
+eq("a value nobody offers falls back", Model.option("mode", function() return "nonsense" end), "local")
+local function options(over)
+	local out = table.clone(DEFAULTS)
+	for k, v in over or {} do out[k] = v end
+	return out
+end
+local gsnap = { tools = { rec("jq", "1", GLOBAL), rec("bat", "1", GLOBAL), rec("fd", "1", GLOBAL) } }
+local snap = {
+	merged = { rec("node", "1", LOCAL), rec("go", "1", LOCAL, false), rec("jq", "1", GLOBAL), rec("bat", "1", GLOBAL), rec("fd", "1", GLOBAL) },
+	outdated = { { tool = "node", from = "1", to = "2" }, { tool = "jq", from = "1", to = "2" } },
+	tasks = { { name = "build" }, { name = "lint" }, { name = "tidy", global = true } },
+}
+local function bar(over, jobs, s, g)
+	local parts = {}
+	for _, seg in Model.bar(if s == nil then snap else s, if g == nil then gsnap else g, jobs or {}, options(over), true).segments do table.insert(parts, seg.id .. "=" .. seg.text) end
+	return table.concat(parts, " | ")
+end
+eq("one segment per thing to say", bar(), "main=2 local | missing=1 missing | updates=2 updates | tasks=2 tasks")
+eq("updates of the counted tools only", bar({ updates = "on" }), "main=2 local | missing=1 missing | updates=1 update | tasks=2 tasks")
+eq("global", bar({ mode = "global", updates = "off", tasks = "off" }), "main=3 global")
+eq("mixed", bar({ mode = "mixed", updates = "off", tasks = "off", missing = "off" }), "main=2 local, 3 global")
+eq("merged", bar({ mode = "merged", updates = "off", tasks = "all", missing = "off" }), "main=5 tools | tasks=3 tasks")
+eq("names instead of counts", bar({ show = "tools", updates = "off", tasks = "off", missing = "off" }), "main=node 1 · go 1")
+eq("nothing read yet", Model.bar(nil, nil, {}, DEFAULTS, true).segments[1].text, "mise")
+eq("an empty folder keeps the fixed segment", bar(nil, nil, { merged = {}, tasks = {} }), "main=0 local")
+local moved = table.clone(snap)
+moved.merged = { rec("node", "2", LOCAL), rec("jq", "1", GLOBAL) }
+eq("an update that was installed since is not counted", bar({ tasks = "off" }, nil, moved), "main=1 local | updates=1 update")
+local function job(kind, state, title) return { id = title, kind = kind, state = state, title = title } end
+eq("one job is named", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build") }), "main=2 local | jobs=build")
+eq("several are counted", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build"), job("fetch", "waiting", "x") }), "main=2 local | jobs=2 running")
+eq("a failure wins", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build"), job("run", "failed", "lint") }), "main=2 local | jobs=lint failed")
+
+Lib.section("what may run side by side")
+local function clash(kind, other) return Model.conflict(kind, { job(other, "running", "other") }) ~= nil end
+check("tasks never wait, for tasks or changes", not clash("run", "run") and not clash("run", "delete") and not clash("run", "write"))
+check("and hold nothing back", not clash("fetch", "run") and not clash("write", "run") and not clash("delete", "run"))
+check("installs and upgrades run together", not clash("fetch", "fetch") and not clash("fetch", "write"))
+check("config writers take turns", clash("write", "write"))
+check("removals are alone among changes", clash("delete", "fetch") and clash("delete", "delete") and clash("fetch", "delete") and clash("write", "delete"))
+check("a failed job holds nothing back", Model.conflict("write", { job("write", "failed", "x") }) == nil)
+eq("upgrade downloads", Model.job_kind("upgrade", nil), "fetch")
+eq("upgrade --bump writes the config", Model.job_kind("upgrade", true), "write")
+eq("use writes", Model.job_kind("use", nil), "write")
+eq("prune removes", Model.job_kind("prune", nil), "delete")
+
+Lib.section("command lines for the shell of the pane")
+local argv = { "C:\\Program Files\\mise.exe", "run", "say", "--", "two words", "it's", "a$b" }
+eq("PowerShell", Model.shell_line("pwsh.exe", argv, true), "& 'C:\\Program Files\\mise.exe' run say -- 'two words' 'it''s' 'a$b'")
+eq("cmd", Model.shell_line("cmd.exe", { "mise", "run", "two words" }, true), 'mise run "two words"')
+eq("bash", Model.shell_line("bash", { "mise", "run", "it's", "a$b" }, false), "mise run 'it'\\''s' 'a$b'")
+eq("an unknown shell gets the system's family", Model.shell_line(nil, { "mise", "x y" }, true), "mise 'x y'")
+eq("a splat is quoted in PowerShell", Model.shell_line("pwsh", { "mise", "use", "@scope/x" }, true), "mise use '@scope/x'")
+check("Ctrl+C is told from a failure", Model.interrupted(130) and Model.interrupted(-1073741510) and not Model.interrupted(1))
+check("typed commands that change mise", Model.changes_mise("mise use node@22") and Model.changes_mise("& 'C:\\x\\mise.exe' up") and Model.changes_mise("mise -y install"))
+check("and those that do not", not Model.changes_mise("mise ls") and not Model.changes_mise("mise run install-x") and not Model.changes_mise("git status"))
 
 Lib.section("path keys")
 check("macOS /private spellings are one place", Model.same_path("/private/var/folders/x/app", "/var/folders/x/app/", false))

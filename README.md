@@ -1,10 +1,10 @@
 # mise for Tern
 
-A native panel for [mise](https://mise.jdx.dev) inside [Tern](https://tern.so). See the tools a folder asks for, install what is missing, upgrade, add and remove tools, and create or edit tasks without leaving the terminal.
+[mise](https://mise.jdx.dev) inside [Tern](https://tern.so): the status bar says what the folder in front of you needs, and a native panel shows its tools and tasks. Install what is missing, upgrade, add and remove tools, run tasks, and create or edit them without leaving the terminal.
 
 <p align="center">
-  <img src="docs/images/tools.png" alt="Tools tab: merged view of a project and the global config" width="49%">
-  <img src="docs/images/tasks.png" alt="Tasks tab: a selected task with its TOML source and actions" width="49%">
+  <img src="docs/images/home.png" alt="The project screen: what is missing, what has an update, the tasks to run and the tools of the folder" width="49%">
+  <img src="docs/images/tasks.png" alt="Tasks: the list and the selected task with its TOML source and actions" width="49%">
 </p>
 
 ## Install
@@ -17,37 +17,52 @@ Then run **mise: Open** from the command palette (`Ctrl/Cmd+Shift+P`), or press 
 
 Update with the same command plus `--force`.
 
-Requirements: Tern and mise on Windows or macOS. The plugin finds mise by itself (PATH, the usual install locations, `MISE_*` overrides) and lets you pick a binary if it cannot.
+Requirements: Tern 1.0 or newer and mise, on Windows or macOS. The plugin finds mise by itself (PATH, the usual install locations, `MISE_*` overrides) and lets you pick a binary if it cannot.
 
-## What it does
+## In the status bar
+
+<img src="docs/images/bar.png" alt="Segments for the folder in focus, and the card one of them opens" width="42%" align="right">
+
+One segment is always there: the tools of the folder in the selected tab. The others exist only while they have something to say:
+
+- **missing**: tools the folder asks for that are not installed. The card has **Install all**.
+- **updates**: newer versions, global tools included.
+- **tasks**: type to find one, Enter runs it.
+- **running**: what runs now. One job takes you to its terminal, several open a list.
+
+Click a segment to open its card. In **Settings › Status bar** choose what the fixed counter counts (local, global, mixed or merged), counts or tool names, which segments may appear, and whether they are separate, a single segment, or Tern widgets you place yourself.
+
+The numbers come from Tern's status line, so the bar needs its *Status* item (Tern shows it by default).
+
+<br clear="right">
+
+## The panel
+
+**Home** is about the folder: what is missing, what has an update, its tasks and its tools. The search finds both.
 
 **Tools**
-- Three views of the focused folder: **Merged** (what mise resolves here), **Global** and **Local**. The header always names the folder and the config files behind the view, so "local" is never ambiguous.
-- Each tool shows its version, status (Active, Missing, Update), where it is requested (`mise.toml` in this folder, a parent folder, the global config) and what version would replace it.
-- Filter as you type, then install missing tools, upgrade, add or remove.
+- **Merged** (what mise resolves here), **Local** and **Global**. What is missing comes first, then what this folder asks for, then the rest, folded.
+- Open a row to see what is requested, by which file, where it is installed, and what you can do with it.
 
 **Tasks**
-- Lists every task mise knows for the folder, with its description and the TOML that defines it.
-- **Run** opens a terminal beside the panel and runs `mise run <task>`.
-- **New task** and **Edit** use a form. Fill in what you need and leave the rest empty; only the fields you fill are written. The command, and the description, are multi-line editors, so scripts stay readable. A live **Source** preview shows the exact TOML before anything is written.
-- Editing rewrites only the lines you changed. Comments, other keys and neighbouring tasks stay as they are. **Edit source** opens the file at the task.
+- Every task mise knows for the folder. Pick one with a click, or with the arrows and Enter; type its arguments, if any, and Enter runs it.
+- **New task** and **Edit** use a form. Fill in what you need and leave the rest empty; only the fields you fill are written. **Source** shows the exact TOML.
+- Editing rewrites only the lines you changed. Comments, other keys and neighbouring tasks stay as they are.
 
-**More**
-- **Overview**: the folders mise reports, plus `mise doctor`.
-- **Config**: the config files that apply here, in order.
-- **Activity**: every command the plugin ran, with its output.
-- **Settings**: mise settings, and what the widget shows (local counters, global, mixed or merged; counters or tool names).
+**Config** lists the files that apply here, nearest first. **Activity** lists what you ran and how it ended. **Settings** has the status bar, where changes run, how often to look for updates, and mise's own settings.
 
-## Widget
+The arrows, Enter and Escape work everywhere, and typing goes to the search.
 
-Add **mise** in Tern's *Edit widgets* to get a compact chip with the counters of the focused folder, for example `3 local · 1 missing`. It is one chip and nothing else is added to the status line, so it never doubles up next to your other widgets. Hover for local, global and merged counts; click to open the panel.
+## Changes run in a real terminal
 
-## Every change is reviewed first
+Tasks, installs and upgrades run in a terminal below, with colours, progress bars and prompts, and stay there for you to scroll back. Several run at once: tasks never wait, and installs and upgrades of different tools run in parallel. Changes that write a config file go one at a time, because mise can lose edits when two of them write the same file; the next one starts by itself. In Settings you can send them to a new tab, or keep the output inside the panel.
 
-Nothing runs when you press a button. You get a plan that shows the exact command (or the exact lines of TOML), what it will touch, and a dry run when mise offers one. Run it, or back out. Task files are read back by mise after a write; if mise cannot read the result, the file is restored.
+## What you see before anything changes
+
+**Install** runs at once: it only fetches versions your config already asks for. Everything that edits a file, upgrades or deletes shows first the exact command, or the exact lines of TOML, and a dry run when mise offers one. A name ending in "…" means there is a step before it happens. Task files are read back by mise after a write; if mise cannot read the result, the file is restored.
 
 <p align="center">
-  <img src="docs/images/task-editor.png" alt="New task dialog with a multi-line command and a live source preview" width="60%">
+  <img src="docs/images/task-editor.png" alt="New task dialog with a multi-line command and its source" width="55%">
 </p>
 
 ## Where mise's folders are
@@ -68,14 +83,14 @@ You need [Lune](https://lune-org.github.io/docs) on `PATH` (or `LUNE=/path/to/lu
 
 `bun scripts/screenshots.ts` regenerates the pictures above from a throwaway world.
 
-Layout: `model.luau` parses mise output, `store.luau` holds state and actions, `view.luau` draws, `host.luau` is the panel block, `window.luau` is the window half (commands, widget), `tasks.luau` edits task TOML, `plan.luau` builds the reviewed plans.
+Layout: `model.luau` parses mise output and builds the status bar, `store.luau` holds state and actions, `view.luau` builds the screens as plain data, `panel.luau` and `panel.css` draw them, `host.luau` connects the two. `window.luau` is the window half (commands, status bar, terminals, what may run together) and `popup.luau` its cards. `tasks.luau` edits task TOML, `plan.luau` builds the reviewed plans, `moments.luau` groups the activity by time.
 
 ## Known limits
 
 - The panel is a block, not a sidebar item.
 - Tool requests are changed through mise (`mise use`, `mise unuse`); there is no per-tool TOML editor. Task TOML is edited directly.
-- A task whose command is several array entries, an inline table, or a multi-line string with a line-ending backslash is shown but not editable in the form; use **Edit source**.
-- The widget counts available updates only after the Tools tab has loaded them.
+- A task whose command is several array entries, an inline table, or a multi-line string with a line-ending backslash is shown but not editable in the form; use **Open file**.
+- At most three terminals stand side by side in a tab; the next one opens in a tab of its own.
 
 ## License
 

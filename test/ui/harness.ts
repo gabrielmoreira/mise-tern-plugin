@@ -1,7 +1,7 @@
 // Isolated Tern for UI tests: private config dir, private daemon pipe, one window with a control port.
 // Never touches the user's own daemon or config. Works on Windows (named pipe) and macOS (unix socket).
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, cpSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir, platform } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,6 +33,26 @@ async function freePort(): Promise<number> {
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Tern gives a shell the login environment, not the one Tern was started with: without this, a command typed in a pane of
+ *  the test window would reach the developer's own mise. A small plugin puts the test world into every shell, and keeps
+ *  the developer's shell profile out. */
+function worldPlugin(dir: string, env: Record<string, string>): string {
+  const root = join(dir, "test-world");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "plugin.toml"), 'schema = 1\nid = "test-world"\nname = "Test world"\nversion = "0.1.0"\ndescription = "Test environment for shells."\nhost = "host.luau"\n');
+  const pairs = Object.entries(env).map(([k, v]) => `\t[${JSON.stringify(k)}] = ${JSON.stringify(v)},`).join("\n");
+  writeFileSync(join(root, "host.luau"), `local ENV = {\n${pairs}\n}
+tern.on("spawn", function(spec)
+	for k, v in ENV do spec.env[k] = v end
+	if string.find(string.lower(spec.program), "pwsh", 1, true) or string.find(string.lower(spec.program), "powershell", 1, true) then
+		table.insert(spec.args, 1, "-NoProfile")
+	end
+	return spec
+end)
+`);
+  return root;
+}
+
 export class TernSession {
   dir = "";
   port = 0;
@@ -42,8 +62,8 @@ export class TernSession {
   bin = ternBinary();
   shots = "";
 
-  /** Starts an isolated daemon and window with `pluginDir` installed. `env` extra variables reach every Tern process (and so the plugin's children). */
-  static async start(pluginDir: string, extraEnv: Record<string, string> = {}, opts: { settings?: object; cwd?: string; extraPlugins?: string[] } = {}): Promise<TernSession> {
+  /** Starts an isolated daemon and window with `pluginDir` installed. `extraEnv` reaches Tern, the plugin's children and every shell. */
+  static async start(pluginDir: string, extraEnv: Record<string, string> = {}, opts: { settings?: object; cwd?: string } = {}): Promise<TernSession> {
     const s = new TernSession();
     s.dir = mkdtempSync(join(tmpdir(), "tern-ui-"));
     const cfg = join(s.dir, "cfg");
@@ -62,11 +82,8 @@ export class TernSession {
       STENCIL_LOG: "warn,tern::plugin=debug",
       ...extraEnv,
     };
-    if (opts.settings) {
-      const fs = await import("node:fs");
-      fs.writeFileSync(join(cfg, "settings.json"), JSON.stringify(opts.settings));
-    }
-    for (const dir of [pluginDir, ...(opts.extraPlugins ?? [])]) {
+    if (opts.settings) writeFileSync(join(cfg, "settings.json"), JSON.stringify(opts.settings));
+    for (const dir of [pluginDir, worldPlugin(s.dir, extraEnv)]) {
       const inst = spawnSync(s.bin.cli, ["plugin", "install", resolve(dir), "--force"], { env: s.env, encoding: "utf8" });
       if (inst.status !== 0) throw new Error("plugin install failed: " + inst.stdout + inst.stderr);
     }

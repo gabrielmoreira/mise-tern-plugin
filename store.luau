@@ -1,7 +1,8 @@
 --!nonstrict
--- Navigator state and effects. One store per block; the view only reads `S`, the host block only calls
--- `Store.dispatch`. Reads go through request epochs so an answer for a folder or scope the user already left is
--- dropped; mutations go through a reviewed plan (plan.luau) and are recorded in the Activity history.
+-- The panel's state and effects. One store per panel; the view only reads `S`, the host only calls `Store.dispatch` and
+-- `Store.submit`. A read whose folder or data moved on is dropped when it answers. Changes that download, build or delete
+-- become jobs the window half runs in a terminal (kv "mise.jobs"), side by side where mise allows it; the short ones run
+-- here after a review. Everything a panel starts ends up in the Activity history.
 
 local Cli = require("./misecli")
 local Model = require("./model")
@@ -14,90 +15,96 @@ local Store = {}
 
 local READ_GAP_MS = 60
 local HISTORY_MAX = 100
-local TAIL_MAX = 16 * 1024
+local TAIL_MAX = 4 * 1024
 local OUTPUT_LINES = 200
-local LOCK_STALE_S = 15 * 60
+local PANEL_JOB_STALE_S = 15 * 60
 
--- Dataset definitions: how each read is made and parsed. `cwd` datasets follow the folder shown.
+-- Changes that download, build or delete run in a real terminal; the rest are instant file edits.
+local TERMINAL_OPS = { run = true, install = true, use = true, upgrade = true, uninstall = true, prune = true }
+-- Instant changes: their dialog closes by itself when they worked.
+local INSTANT_OPS = { trust = true, setting = true, unuse = true, task_create = true, task_edit = true, task_delete = true, task_add = true }
+Store.TERMINAL_OPS = TERMINAL_OPS
+
+-- Dataset definitions: how each read is made and parsed. `cwd` datasets follow the folder shown, `net` ones ask the network.
 local DS = {
 	current = { op = "ls", input = function(S) return { scope = "merged", cwd = S.cwd } end, parse = Model.parse_ls, cwd = true },
-	global = { op = "ls", input = function(S) return { scope = "global" } end, parse = Model.parse_ls },
-	["local"] = { op = "ls", input = function(S) return { scope = "local", cwd = S.cwd } end, parse = Model.parse_ls, cwd = true },
+	global = { op = "ls", input = function(_) return { scope = "global" } end, parse = Model.parse_ls },
 	all = { op = "ls", input = function(S) return { scope = "all", cwd = S.cwd } end, parse = Model.parse_ls, cwd = true },
 	outdated_merged = { op = "outdated", input = function(S) return { scope = "merged", cwd = S.cwd } end, parse = Model.parse_outdated, cwd = true, net = true },
-	outdated_global = { op = "outdated", input = function(S) return { scope = "global" } end, parse = Model.parse_outdated, net = true },
-	outdated_local = { op = "outdated", input = function(S) return { scope = "local", cwd = S.cwd } end, parse = Model.parse_outdated, cwd = true, net = true },
+	outdated_global = { op = "outdated", input = function(_) return { scope = "global" } end, parse = Model.parse_outdated, net = true },
 	tasks = { op = "tasks", input = function(S) return { cwd = S.cwd } end, parse = Model.parse_tasks, cwd = true },
 	config = { op = "config", input = function(S) return { cwd = S.cwd } end, parse = Model.parse_config, cwd = true },
 	doctor = { op = "doctor", input = function(S) return { cwd = S.cwd } end, parse = function(v) return v end, cwd = true },
 	settings = { op = "settings", input = function(S) return { cwd = S.cwd } end, parse = function(v) return v or {} end, cwd = true },
 }
-Store.DS = DS
 
 local function now_s(): number
 	return os.time()
 end
 
-local function windows(): boolean
-	return tern.runtime.os == "windows"
-end
-
 -- Construction ------------------------------------------------------------------------------------------------
 
-function Store.new(opts: { redraw: (any) -> (), effect: (any, string, any) -> (), surface: string? }): any
-	local S = {
-		surface = opts.surface or "block",
+Store.TABS = { "home", "tools", "tasks", "config", "activity", "settings", "overview" }
+
+function Store.new(opts: { redraw: (any) -> (), effect: (any, string, any) -> () }): any
+	local scope = tern.kv.get("mise.scope")
+	return {
 		redraw_fn = opts.redraw,
 		effect_fn = opts.effect,
-		tab = "tools",
-		scope = tern.kv.get("mise.scope") or "merged",
-		more = false,
-		filter = "",
-		status_filter = nil,
-		cursor = nil,
-		selected = nil,
+		tab = "home",
+		scope = if scope == "global" or scope == "local" then scope else "merged", -- of the Tools screen
+		view = "all", -- of the Tools screen: all | updates | missing
+		shut = { ready = true, unused = true }, -- groups whose rows are hidden
+		task = nil, -- the task below the table: a name, false when closed, nil for the most recent one
+		task_filter = "all", -- all | local | global | a prefix
+		activity = "all", -- all | failed
+		settings_tab = "bar", -- bar | run | mise
+		filters = { home = "", tools = "", tasks = "" },
+		cursor = nil, -- the row the arrow keys are on
+		selected = nil, -- the row that is open
 		cwd = nil,
+		pinned_cwd = nil,
 		setup = { status = "idle" },
 		ds = {},
-		epoch = 0,
 		dialog = nil,
 		history = {},
-		windows = windows(),
-		reads_paused = tern.kv.get("mise.readsPaused") == true,
-		network_reads = tern.kv.get("mise.networkReads") or "on-view",
-		task_query = "",
-		recent = {},
-		revealed = {},
-		toast = nil,
+		windows = tern.runtime.os == "windows",
 	}
-	if S.scope ~= "global" and S.scope ~= "local" and S.scope ~= "merged" then S.scope = "merged" end
-	return S
 end
 
 local function redraw(S)
-	if S.redraw_fn then S.redraw_fn(S) end
+	S.redraw_fn(S)
 end
 
 local function effect(S, kind: string, data: any)
-	if S.effect_fn then S.effect_fn(S, kind, data) end
+	S.effect_fn(S, kind, data)
+end
+
+-- What is typed in the search field of the screen shown.
+function Store.filter(S): string
+	return S.filters[S.tab] or ""
 end
 
 -- Datasets -----------------------------------------------------------------------------------------------------
 
+-- { status = "idle"|"loading"|"ok"|"stale"|"error"|"nocwd", value?, error?, at? }. An older value stays while a new read runs.
 function Store.state(S, key: string): any
 	return S.ds[key] or { status = "idle" }
 end
 
--- Rows or nil.
 function Store.data(S, key: string): any
 	local d = S.ds[key]
 	return d and d.value
 end
 
-local function invalidate(S, cwd_only: boolean?)
-	S.epoch += 1
+-- Marks reads as out of date. `cwd`: the folder changed, so its values go too. `quiet`: the periodic pass, which leaves
+-- network reads and reads still under way alone.
+local function expire(S, how: { cwd: boolean?, quiet: boolean? })
 	for key, def in DS do
-		if not cwd_only or def.cwd then S.ds[key] = nil end
+		local d = S.ds[key]
+		if d and not (how.cwd and not def.cwd) and not (how.quiet and (def.net or d.status == "loading")) then
+			S.ds[key] = if how.cwd then nil else { status = "stale", value = d.value }
+		end
 	end
 end
 
@@ -106,153 +113,157 @@ local scheduled = 0
 local function load(S, key: string, force: boolean?)
 	local def = DS[key]
 	local d = S.ds[key]
-	if not force and d and (d.status == "loading" or d.status == "ok") then return end
-	if S.reads_paused and not force and d == nil then
-		S.ds[key] = { status = "paused" }
-		return
-	end
+	if d and (d.status == "loading" or (d.status == "ok" and not force)) then return end
 	if def.cwd and not S.cwd then
 		S.ds[key] = { status = "nocwd" }
 		return
 	end
-	local epoch = S.epoch
 	local previous = d and d.value
-	S.ds[key] = { status = "loading", value = previous, stale = previous ~= nil }
-	-- Reads are spaced so opening a tab never starts a burst of mise processes.
+	local mine = { status = "loading", value = previous }
+	S.ds[key] = mine
+	-- Reads are spaced so opening a screen never starts a burst of mise processes.
 	local delay = scheduled * READ_GAP_MS
 	scheduled += 1
 	tern.timer(delay, function()
 		scheduled = math.max(0, scheduled - 1)
-		if S.epoch ~= epoch then return end
+		if S.ds[key] ~= mine then return end
 		Cli.run(def.op, def.input(S), function(result)
-			if S.epoch ~= epoch then return end
+			if S.ds[key] ~= mine then return end
 			if result.ok then
-				S.ds[key] = { status = "ok", value = def.parse(result.value), at = now_s(), took_ms = result.took_ms }
-				if result.error == nil and result.stderr and key == "current" then
-					S.stderr_current = result.stderr
-				end
+				S.ds[key] = { status = "ok", value = def.parse(result.value), at = now_s() }
+				if key == "current" or key == "tasks" then S.untrusted = nil end
+				Store.publish(S, key)
 			else
-				S.ds[key] = { status = "error", error = result.error, value = previous, stale = previous ~= nil }
+				S.ds[key] = { status = "error", error = result.error, value = previous }
 				if result.error.code == "UNTRUSTED_CONFIG" then S.untrusted = result.error.untrusted_path or S.untrusted or true end
 			end
-			Store.publish(S, key)
 			redraw(S)
 		end)
 	end)
 end
-Store.load = load
+
+-- The update check of a scope: what a folder asks for includes the global tools it does not replace.
+local function outdated_key(scope: string): string
+	return if scope == "global" then "outdated_global" else "outdated_merged"
+end
 
 -- Datasets the current screen needs.
 function Store.needs(S): { string }
 	local tab = S.tab
-	if tab == "tools" then
-		local out
-		if S.scope == "global" then out = { "global", "all" }
-		elseif S.scope == "local" then out = { "local", "all", "config", "global" }
-		else out = { "current", "global", "local", "all", "config" } end
-		return out
-	elseif tab == "tasks" then return { "tasks", "config", "global" }
-	elseif tab == "overview" then return { "current", "all", "config", "doctor" }
+	if tab == "home" then return { "current", "global", "tasks", "outdated_merged" }
+	elseif tab == "tools" then return { "current", "global", "all", outdated_key(S.scope) }
+	elseif tab == "tasks" then return { "tasks", "global", "config" }
+	elseif tab == "overview" then return { "current", "global", "all" }
 	elseif tab == "config" then return { "config" }
-	elseif tab == "settings" then return { "settings" }
+	elseif tab == "settings" and S.settings_tab == "mise" then return { "settings" }
 	end
 	return {}
 end
 
-local function outdated_key(S): string
-	return "outdated_" .. S.scope
-end
-
--- Fills in whatever the screen shows and has not loaded. Network reads run only while their view is open.
+-- Reads whatever the screen shows and has not loaded.
 function Store.ensure(S)
 	if not Cli.exe then return end
 	for _, key in Store.needs(S) do load(S, key) end
-	if S.tab == "tools" and S.network_reads == "on-view" then load(S, outdated_key(S)) end
+	if S.dialog and S.dialog.kind == "upgrade" then
+		for _, key in { "current", "global", outdated_key(S.dialog.scope) } do load(S, key) end
+	end
 end
 
-function Store.refresh(S)
-	invalidate(S)
+-- Reads everything on screen again; the periodic pass (`quiet`) does not ask the network.
+function Store.refresh(S, quiet: boolean?)
+	if S.setup.status == "missing" then
+		if not quiet then Store.start(S) end
+		return
+	end
+	expire(S, { quiet = quiet })
 	Store.ensure(S)
 	redraw(S)
 end
 
--- Publishes what the widget shows, read from kv by the window half (never from mise there).
--- Per folder: { cwd, at, merged = {tools}, localtools = {tools}, updates = { merged, ["local"] } }; global: one key.
-local function tool_list(records: { any }): { any }
-	local out = {}
-	for _, r in records do
-		table.insert(out, { tool = r.tool, version = r.version, requested = r.requested, installed = r.installed, active = r.active, source = r.source_path })
-	end
-	return out
-end
-Store.tool_list = tool_list
-
-local function update_count(map: any): number
-	local n = 0
-	for _, e in map or {} do if e.update then n += 1 end end
-	return n
-end
-
+-- Snapshots: what the status bar shows, kept in kv for the window half.
+-- Per folder { cwd, at, merged = {tools}, outdated = {{tool, from, to}}, outdated_at, tasks = {{name, description, global}} };
+-- global { at, tools, outdated, outdated_at } under one key.
 Store.GLOBAL_SNAPSHOT = "mise.snap.global"
-
-function Store.publish(S, key: string?)
-	if key == nil then return end
-	if key == "global" or key == "outdated_global" then
-		local snap = tern.kv.get(Store.GLOBAL_SNAPSHOT) or {}
-		if key == "global" then
-			local d = S.ds.global
-			if not d or d.status ~= "ok" then return end
-			snap.tools = tool_list(d.value)
-		else
-			local d = S.ds.outdated_global
-			if not d or d.status ~= "ok" then return end
-			snap.updates = update_count(d.value)
-		end
-		snap.at = now_s()
-		tern.kv.set(Store.GLOBAL_SNAPSHOT, snap)
-		return
-	end
-	if not S.cwd then return end
-	local skey = Store.snapshot_key(S.cwd)
-	local snap = tern.kv.get(skey) or {}
-	snap.cwd, snap.at = S.cwd, now_s()
-	snap.untrusted = S.untrusted and true or nil
-	snap.unavailable, snap.error = nil, nil
-	if key == "current" then
-		local d = S.ds.current
-		if not d or d.status ~= "ok" then return end
-		snap.merged = tool_list(d.value)
-	elseif key == "local" then
-		local d = S.ds["local"]
-		if not d or d.status ~= "ok" then return end
-		snap.localtools = tool_list(d.value)
-	elseif key == "outdated_merged" or key == "outdated_local" then
-		local d = S.ds[key]
-		if not d or d.status ~= "ok" then return end
-		snap.updates = snap.updates or {}
-		snap.updates[if key == "outdated_local" then "local" else "merged"] = update_count(d.value)
-	else
-		return
-	end
-	tern.kv.set(skey, snap)
-end
 
 function Store.snapshot_key(cwd: string): string
 	return "mise.snap." .. Model.hash(string.lower(string.gsub(cwd, "\\", "/")))
 end
 
--- A change another surface made (a window's focus, another block's action): reload when the stamp moved.
-function Store.follow(S)
-	local focus = tern.kv.get("mise.focus")
-	local cwd = focus and focus.cwd
-	if cwd and cwd ~= S.cwd and not S.pinned_cwd then
-		Store.set_cwd(S, cwd)
+-- Writes one read into its snapshot; `field` names what `value` is.
+function Store.snapshot(cwd: string?, field: string, value: any)
+	local key = if cwd then Store.snapshot_key(cwd) else Store.GLOBAL_SNAPSHOT
+	local snap = tern.kv.get(key) or {}
+	local out = {}
+	for k, v in snap do out[k] = v end
+	out.cwd, out.at, out.error = cwd, now_s(), nil
+	if field == "merged" or field == "tools" then
+		out[field] = {}
+		for _, r in value do
+			table.insert(out[field], { tool = r.tool, version = r.version, requested = r.requested, installed = r.installed, source_path = r.source_path })
+		end
+	elseif field == "outdated" then
+		out.outdated, out.outdated_at = Model.update_list(value), now_s()
+	elseif field == "tasks" then
+		out.tasks = {}
+		for _, t in value do table.insert(out.tasks, { name = t.name, description = t.description, global = t.global or nil }) end
+	elseif field == "error" then
+		out.error = value
 	end
+	tern.kv.set(key, out)
+	tern.kv.set("mise.snapped", tern.now())
+end
+
+local PUBLISHED = { current = "merged", global = "tools", outdated_merged = "outdated", outdated_global = "outdated", tasks = "tasks" }
+
+function Store.publish(S, key: string)
+	local field = PUBLISHED[key]
+	if field then Store.snapshot(if DS[key].cwd then S.cwd else nil, field, Store.data(S, key)) end
+end
+
+-- Jobs ---------------------------------------------------------------------------------------------------------------
+-- The window half owns kv "mise.jobs", because only a window sees a shell command end. A change that runs inside a panel
+-- is kv "mise.panelJob"; it counts when a new one asks whether it has to wait.
+
+function Store.jobs(): { any }
+	local out = {}
+	for _, job in Model.list(tern.kv.get("mise.jobs")) do table.insert(out, job) end
+	local own = tern.kv.get("mise.panelJob")
+	if own and now_s() - (own.at or 0) < PANEL_JOB_STALE_S then table.insert(out, own) end
+	return out
+end
+
+local function jobs_signature(): string
+	local parts = {}
+	for _, job in Store.jobs() do table.insert(parts, job.id .. job.state .. (if job.stopping then "!" else "")) end
+	return table.concat(parts, " ")
+end
+
+local job_count = 0
+function Store.new_id(): string
+	job_count += 1
+	return string.format("%d-%d-%04x", now_s(), job_count, math.random(0, 65535))
+end
+
+-- What changed outside this panel: the focused folder, another surface's change, a job that moved on.
+function Store.follow(S)
+	if tern.kv.get("mise.executable") ~= S.exe_seen and S.setup.status ~= "loading" and S.setup.status ~= "idle" then
+		Store.start(S)
+		return
+	end
+	local focus = tern.kv.get("mise.focus")
+	local cwd = S.pinned_cwd or (focus and focus.cwd)
+	if cwd and cwd ~= S.cwd then Store.set_cwd(S, cwd) end
+	local jobs = jobs_signature()
+	local moved = jobs ~= S.jobs_seen
+	S.jobs_seen = jobs
 	local stamp = tern.kv.get("mise.changed")
-	if stamp ~= S.seen_stamp then
-		local first = S.seen_stamp == nil
-		S.seen_stamp = stamp
-		if not first and not (S.running) then Store.refresh(S) end
+	if stamp ~= S.changed_seen and not S.running then
+		S.changed_seen = stamp
+		S.history = Model.list(tern.kv.get("mise.history"))
+		Store.refresh(S)
+	elseif moved then
+		S.history = Model.list(tern.kv.get("mise.history"))
+		redraw(S)
 	end
 end
 
@@ -260,28 +271,29 @@ function Store.set_cwd(S, cwd: string)
 	if cwd == S.cwd then return end
 	S.cwd = cwd
 	S.untrusted = nil
-	S.cursor, S.selected = nil, nil
-	invalidate(S, true)
+	S.cursor, S.selected, S.task = nil, nil, nil
+	S.task_filter = "all"
+	expire(S, { cwd = true })
 	Store.ensure(S)
 	redraw(S)
 end
 
 -- Startup -------------------------------------------------------------------------------------------------------
 
-function Store.start(S, done: (() -> ())?)
+function Store.start(S)
 	S.setup = { status = "loading" }
 	redraw(S)
 	local override = tern.kv.get("mise.executable")
+	S.exe_seen = override
 	Cli.setup(if type(override) == "string" and override ~= "" then override else nil, function(info)
-		S.setup = if info.ok then { status = "ok", info = info } else { status = "missing", info = info }
+		S.setup = { status = if info.ok then "ok" else "missing", info = info }
 		local focus = tern.kv.get("mise.focus")
-		if S.cwd == nil and focus and focus.cwd then S.cwd = focus.cwd end
-		if info.ok then Store.ensure(S) end
+		if S.cwd == nil and focus then S.cwd = focus.cwd end
+		S.changed_seen, S.jobs_seen = tern.kv.get("mise.changed"), jobs_signature()
+		S.history = Model.list(tern.kv.get("mise.history"))
+		Store.ensure(S)
 		Store.drift(S)
-		S.recent = tern.kv.get("mise.recent") or {}
-		S.history = tern.kv.get("mise.history") or {}
 		redraw(S)
-		if done then done() end
 	end)
 end
 
@@ -311,56 +323,144 @@ function Store.drift(S)
 	end)
 end
 
--- View model ----------------------------------------------------------------------------------------------------
+-- Tools ------------------------------------------------------------------------------------------------------------
 
--- The tool rows for the current scope, grouped and filtered: { requested = {...}, also = {...} } or nil while loading.
-function Store.tool_rows(S): any
-	local scope = S.scope
-	local key = if scope == "merged" then "current" else scope
-	local recs = Store.data(S, key)
-	if recs == nil then return nil end
-	local all = Store.data(S, "all") or {}
-	local od = Store.data(S, outdated_key(S))
-	local groups = Model.rows(recs, all, od)
-	if scope == "merged" then
-		local merged = Model.merge(recs, Store.data(S, "global"), Store.data(S, "local"), S.cwd, S.windows)
-		for i, row in groups.requested do
-			row.winner = merged[i] and merged[i].winner
-			row.global_request = merged[i] and merged[i].global_request
-			row.local_request = merged[i] and merged[i].local_request
-			row.merge_badges = merged[i] and merged[i].merge_badges
-		end
-	end
-	local function keep(row)
-		if S.status_filter == "missing" and row.status.text ~= "Missing" then return false end
-		if S.status_filter == "updates" and row.status.text ~= "Update" then return false end
-		return Model.matches(row, S.filter)
-	end
-	local out = { requested = {}, also = {}, outdated = od }
-	for _, r in groups.requested do if keep(r) then table.insert(out.requested, r) end end
-	for _, r in groups.also do if S.status_filter == nil and keep(r) then table.insert(out.also, r) end end
-	return out
+local function by_name(a, b): boolean
+	local x, y = string.lower(a.name), string.lower(b.name)
+	if x ~= y then return x < y end
+	return a.id < b.id
 end
 
+-- The rows of a scope sorted by name, and the installed versions nothing here asks for. nil while they are read.
+-- `od` replaces the update check already loaded.
+function Store.rows(S, scope: string, od: any?): ({ any }?, { any })
+	local global = Store.data(S, "global")
+	if not global and Store.state(S, "global").status == "error" then global = {} end
+	local source = if scope == "global" then global else Store.data(S, "current")
+	if not source or not global then return nil, {} end
+	local rows, unused = Model.rows(source, Store.data(S, "all") or {}, od or Store.data(S, outdated_key(scope)), global, S.windows)
+	if scope == "local" then
+		local here = {}
+		for _, r in rows do if r.here then table.insert(here, r) end end
+		rows = here
+	end
+	table.sort(rows, by_name)
+	table.sort(unused, by_name)
+	return rows, unused
+end
+
+function Store.is_shut(S, key: string): boolean
+	return S.shut[key] == true and Store.filter(S) == ""
+end
+
+-- What the Tools screen shows: { counts = { all, updates, missing }, groups = { { key, title, rows, tone?, action? } } }, or
+-- nil while loading.
+function Store.tool_view(S): any
+	local rows, unused = Store.rows(S, S.scope)
+	if not rows then return nil end
+	local q = Store.filter(S)
+	local missing, updates, here, others, ready, idle, total = {}, {}, {}, {}, {}, {}, 0
+	for _, r in rows do
+		if Model.matches(r, q) then
+			total += 1
+			if r.state == "missing" then
+				table.insert(missing, r)
+			else
+				if r.state == "update" then table.insert(updates, r) end
+				table.insert(if r.here then here elseif r.state == "update" then others else ready, r)
+			end
+		end
+	end
+	for _, r in unused do if Model.matches(r, q) then table.insert(idle, r) end end
+	local groups = {}
+	local function add(key: string, title: string, list: { any }, extra: any?)
+		if #list == 0 then return end
+		local g = { key = key, title = title, rows = list }
+		for k, v in extra or {} do g[k] = v end
+		table.insert(groups, g)
+	end
+	-- The counts of the tabs decide which exist, so a view whose last row went away falls back to all of them.
+	local view = if (S.view == "missing" and #missing == 0 and q == "") then "all" else S.view
+	if view == "updates" then
+		add("updates", "Updates", updates, { action = "upgrade", where = true })
+	else
+		add("missing", "Missing", missing, { tone = "warning", action = "install", where = true })
+		if view == "all" then
+			add("here", "This folder", here)
+			add("others", "Global updates", others, { action = "upgrade" })
+			-- On its own screen the global list is the answer, so it starts open there.
+			add(if S.scope == "global" then "global" else "ready", "Global, up to date", ready)
+			if S.scope == "merged" then add("unused", "Installed, not used here", idle, { action = "prune" }) end
+		end
+	end
+	return { view = view, counts = { all = total, updates = #updates, missing = #missing }, groups = groups }
+end
+
+local HITS = 12
+
+-- What the search on the first screen finds: { tasks, tools }, names before descriptions and the folder before global.
+function Store.home_hits(S): { tasks: { any }, tools: { any } }
+	local q = string.lower(Store.filter(S))
+	local function pick(list: { any }): { any }
+		local kept, rank = {}, {}
+		for i, x in list do
+			if Model.matches(x, q) then
+				table.insert(kept, x)
+				rank[x] = (if string.find(string.lower(x.name), q, 1, true) then 0 else 2000) + (if x.here then 0 else 1000) + i
+			end
+		end
+		table.sort(kept, function(a, b) return rank[a] < rank[b] end)
+		return table.move(kept, 1, math.min(HITS, #kept), 1, {})
+	end
+	local tasks = {}
+	for _, t in Store.data(S, "tasks") or {} do
+		local copy = table.clone(t)
+		copy.here = not t.global
+		table.insert(tasks, copy)
+	end
+	return { tasks = pick(tasks), tools = pick((Store.rows(S, "merged")) or {}) }
+end
+
+-- The folder's own tools, those that are missing first (with the global ones a folder needs and lacks).
+function Store.home_tools(S): { any }?
+	local rows = Store.rows(S, "merged")
+	if not rows then return nil end
+	local missing, rest = {}, {}
+	for _, r in rows do
+		if r.state == "missing" then table.insert(missing, r) elseif r.here then table.insert(rest, r) end
+	end
+	return table.move(rest, 1, #rest, #missing + 1, missing)
+end
+
+-- The rows the arrow keys walk, top to bottom: tool row ids and "task:<name>".
 function Store.order(S): { string }
 	local ids = {}
 	if S.tab == "tools" then
-		local rows = Store.tool_rows(S)
-		if rows then
-			for _, r in rows.requested do table.insert(ids, r.id) end
-			for _, r in rows.also do table.insert(ids, r.id) end
+		local view = Store.tool_view(S)
+		for _, g in (view and view.groups) or {} do
+			if not Store.is_shut(S, g.key) then
+				for _, r in g.rows do table.insert(ids, r.id) end
+			end
 		end
 	elseif S.tab == "tasks" then
 		for _, t in Store.task_list(S) do table.insert(ids, "task:" .. t.name) end
+	elseif S.tab == "home" and Store.filter(S) ~= "" then
+		local hits = Store.home_hits(S)
+		for _, t in hits.tasks do table.insert(ids, "task:" .. t.name) end
+		for _, r in hits.tools do table.insert(ids, r.id) end
+	elseif S.tab == "home" then
+		for _, r in Store.home_tools(S) or {} do table.insert(ids, r.id) end
 	end
 	return ids
 end
 
 function Store.find_row(S, id: string): any
-	local rows = Store.tool_rows(S)
-	if not rows then return nil end
-	for _, r in rows.requested do if r.id == id then return r end end
-	for _, r in rows.also do if r.id == id then return r end end
+	for _, scope in { S.scope, "merged" } do
+		local rows, unused = Store.rows(S, scope)
+		for _, list in { rows or {}, unused } do
+			for _, r in list do if r.id == id then return r end end
+		end
+	end
 	return nil
 end
 
@@ -373,7 +473,7 @@ function Store.global_paths(S): { [string]: boolean }
 	return out
 end
 
--- "global config", "this folder", "parent folder: <dir>" or "<dir>" for a config file path.
+-- "global config", "mise.toml in this folder" or "mise.toml in <dir> (parent)" for a config file path.
 function Store.where_label(S, path: string?): string
 	if not path then return "no config file" end
 	if Store.global_paths(S)[Model.path_key(path, S.windows)] then return "global config" end
@@ -382,33 +482,23 @@ function Store.where_label(S, path: string?): string
 	return Model.basename(path) .. " in " .. (string.match(dir, "([^/\\]+)$") or dir) .. " (parent)"
 end
 
--- Tasks: recent (up to three still present) first, then all alphabetically; one entry per task name.
-function Store.task_list(S): { any }
-	local tasks = Store.data(S, "tasks") or {}
-	local q = S.task_query or ""
-	local by_name = {}
-	for _, t in tasks do by_name[t.name] = t end
-	local out, used = {}, {}
-	local recent = (S.recent and S.cwd and S.recent[Store.project_key(S.cwd)]) or {}
-	if q == "" then
-		for _, name in recent do
-			local t = by_name[name]
-			if t and not used[name] then
-				used[name] = true
-				table.insert(out, { name = t.name, description = t.description, source = t.source, dir = t.dir, group = "Recent in this project" })
-			end
-		end
-	end
-	for _, t in tasks do
-		if not used[t.name] and Model.matches(t, q) then
-			table.insert(out, { name = t.name, description = t.description, source = t.source, dir = t.dir, group = if q == "" then "All tasks" else "Results" })
-		end
-	end
-	return out
-end
+-- Tasks ------------------------------------------------------------------------------------------------------------
 
 function Store.project_key(cwd: string): string
-	return if windows() then string.lower(string.gsub(cwd, "\\", "/")) else cwd
+	return if tern.runtime.os == "windows" then string.lower(string.gsub(cwd, "\\", "/")) else cwd
+end
+
+-- Names of the tasks last run from a folder, newest first.
+function Store.recent_of(cwd: string?): { string }
+	local recent = tern.kv.get("mise.recent")
+	return Model.list(recent and cwd and recent[Store.project_key(cwd)])
+end
+
+-- The last run of a task from this plugin: { state = "running"|"done"|"failed"|"stopped", at, took_ms?, status? } or nil.
+function Store.task_run_state(S, name: string): any
+	local runs = tern.kv.get("mise.taskRuns")
+	local here = runs and S.cwd and runs[Store.project_key(S.cwd)]
+	return here and here[name]
 end
 
 function Store.task(S, name: string): any
@@ -418,46 +508,108 @@ function Store.task(S, name: string): any
 	return nil
 end
 
+local function in_filter(t, filter: string): boolean
+	if filter == "all" then return true end
+	if filter == "global" or filter == "local" then return (filter == "global") == t.global end
+	return not t.global and string.sub(t.name, 1, #filter + 1) == filter .. ":"
+end
+
+local CHIP_MIN, CHIPS_MAX = 3, 4
+
+-- The filters above the table: { { id, title, n } }. A prefix gets one when at least three tasks of the folder share it.
+function Store.task_chips(S): { any }
+	local tasks = Store.data(S, "tasks") or {}
+	local count, order = { ["local"] = 0, global = 0 }, {}
+	for _, t in tasks do
+		local side = if t.global then "global" else "local"
+		count[side] += 1
+		local prefix = not t.global and string.match(t.name, "^([^:]+):")
+		if prefix then
+			local id = prefix .. ":"
+			if not count[id] then table.insert(order, prefix) end
+			count[id] = (count[id] or 0) + 1
+		end
+	end
+	table.sort(order, function(a, b)
+		local x, y = count[a .. ":"], count[b .. ":"]
+		return if x ~= y then x > y else a < b
+	end)
+	local out = { { id = "all", title = "All", n = #tasks } }
+	if count["local"] > 0 then table.insert(out, { id = "local", title = "This folder", n = count["local"] }) end
+	for i, prefix in order do
+		if i > CHIPS_MAX or count[prefix .. ":"] < CHIP_MIN then break end
+		table.insert(out, { id = prefix, title = prefix, n = count[prefix .. ":"] })
+	end
+	if count.global > 0 then table.insert(out, { id = "global", title = "Global", n = count.global }) end
+	return out
+end
+
+-- The tasks of the table: this folder's before the global ones, the ones run lately first.
+function Store.task_list(S): { any }
+	local q = S.filters.tasks
+	local rank, out = {}, {}
+	for i, name in Store.recent_of(S.cwd) do rank[name] = i end
+	for _, t in Store.data(S, "tasks") or {} do
+		if in_filter(t, S.task_filter) and Model.matches(t, q) then table.insert(out, t) end
+	end
+	table.sort(out, function(a, b)
+		if a.global ~= b.global then return b.global end
+		local x, y = rank[a.name] or math.huge, rank[b.name] or math.huge
+		if x ~= y then return x < y end
+		return a.name < b.name
+	end)
+	return out
+end
+
+-- The task shown below the table, or nil when it is closed or there is none.
+function Store.current_task(S): any
+	if S.task == false then return nil end
+	local list = Store.task_list(S)
+	for _, t in list do if t.name == S.task then return t end end
+	return list[1]
+end
+
+-- Tasks to offer as buttons: the recent ones, then the folder's.
+function Store.quick_tasks(S, limit: number): { any }
+	local out, seen = {}, {}
+	local function add(t)
+		if t and not seen[t.name] and #out < limit then
+			seen[t.name] = true
+			table.insert(out, t)
+		end
+	end
+	for _, name in Store.recent_of(S.cwd) do add(Store.task(S, name)) end
+	for _, t in Store.data(S, "tasks") or {} do if not t.global then add(t) end end
+	return out
+end
+
 -- History ------------------------------------------------------------------------------------------------------
 
-local function history_add(S, entry: any)
-	table.insert(S.history, 1, entry)
-	while #S.history > HISTORY_MAX do table.remove(S.history) end
-	tern.kv.set("mise.history", S.history)
-end
-
--- Mutation lock shared by every window: one running change at a time.
-local function lock_free(S): boolean
-	local lock = tern.kv.get("mise.lock")
-	if type(lock) ~= "table" then return true end
-	if now_s() - (lock.at or 0) > LOCK_STALE_S then return true end
-	return lock.owner == S
-end
-
-local function take_lock(S, op: string)
-	tern.kv.set("mise.lock", { op = op, at = now_s() })
-end
-
-local function drop_lock()
-	tern.kv.set("mise.lock", nil)
+-- Adds an entry to the history every surface shares: { op, title, args, argv (as shown), cwd, status = "ok"|"failed"|"stopped",
+-- exit?, took_ms?, output_tail?, bump? }.
+function Store.history_add(entry: any): { any }
+	entry.id, entry.at = Store.new_id(), now_s()
+	local list = { entry }
+	for _, h in Model.list(tern.kv.get("mise.history")) do
+		if #list < HISTORY_MAX then table.insert(list, h) end
+	end
+	tern.kv.set("mise.history", list)
+	return list
 end
 
 -- Plans and dialogs ----------------------------------------------------------------------------------------------
 
-local function open_plan(S, plan: any, from: any?)
+local function open_plan(S, plan: any)
 	local prev = S.dialog
-	S.dialog = { kind = "plan", plan = plan, phase = "review", output = {}, from = from, keep_old = false,
-		return_to = if prev and prev.kind == "taskform" then prev else nil }
+	S.dialog = { kind = "plan", plan = plan, phase = "review", output = {},
+		return_to = if prev and prev.kind ~= "plan" then prev else nil }
 	if plan.dry then
 		S.dialog.dry = { status = "loading" }
 		local dialog = S.dialog
 		Cli.run("use_dry", { argv = plan.dry.argv, cwd = plan.cwd }, function(result)
 			if S.dialog ~= dialog then return end
 			if result.ok then
-				local text = Redaction.text((result.text or "") .. (if result.stderr and result.stderr ~= "" then "\n" .. result.stderr else ""))
-				dialog.dry = { status = "ok", text = text }
-				local target = Plan.parse_dry_target(result.text or "")
-				if target then dialog.target = target end
+				dialog.dry = { status = "ok", text = Redaction.text((result.text or "") .. (if result.stderr and result.stderr ~= "" then "\n" .. result.stderr else "")) }
 			else
 				dialog.dry = { status = "error", text = (result.error.stderr_tail or result.error.message) }
 			end
@@ -466,7 +618,6 @@ local function open_plan(S, plan: any, from: any?)
 	end
 	redraw(S)
 end
-Store.open_plan = open_plan
 
 local function close_dialog(S)
 	if S.dialog and S.dialog.phase == "running" then return end
@@ -475,33 +626,56 @@ local function close_dialog(S)
 end
 
 local function finish_run(S, dialog: any, status: number, took_ms: number, stderr_tail: string)
-	local ok = status == 0
+	local plan, ok = dialog.plan, status == 0
 	dialog.phase = if ok then "done" else "failed"
 	dialog.status, dialog.took_ms = status, took_ms
 	dialog.stderr_tail = stderr_tail
-	if not ok then
-		local kind = Model.error_kind(stderr_tail)
-		dialog.error_kind = kind
-		if kind == "UNTRUSTED_CONFIG" then dialog.untrusted_path = Model.untrusted_path(stderr_tail) end
-	end
-	drop_lock()
+	if not ok and Model.error_kind(stderr_tail) == "UNTRUSTED_CONFIG" then dialog.untrusted_path = Model.untrusted_path(stderr_tail) end
+	tern.kv.set("mise.panelJob", nil)
 	S.running = nil
 	local tail = table.concat(dialog.output, "\n")
 	if #tail > TAIL_MAX then tail = "…" .. string.sub(tail, -TAIL_MAX) end
-	history_add(S, {
-		id = tostring(now_s()) .. "-" .. tostring(#S.history),
-		at = now_s(), op = dialog.plan.id, title = dialog.plan.title,
-		argv = dialog.plan.display or Plan.command_text(Cli.exe, dialog.plan.argv), cwd = dialog.plan.cwd, scope = S.scope,
-		status = if ok then "ok" else "failed", exit = status, took_ms = took_ms, output_tail = Redaction.text(tail),
+	S.history = Store.history_add({
+		op = plan.id, title = plan.title, args = if #plan.argv > 0 then plan.argv else nil, bump = plan.bump,
+		argv = plan.display or Plan.command_text(Cli.exe, plan.argv), cwd = plan.cwd,
+		status = if ok then "ok" elseif dialog.cancelled then "stopped" else "failed",
+		exit = status, took_ms = took_ms, output_tail = Redaction.text(tail),
 	})
+	if ok and INSTANT_OPS[plan.id] then
+		-- Nothing left to read: say it in a toast and go back to the screen.
+		if S.dialog == dialog then S.dialog = nil end
+		effect(S, "toast", { level = "success", text = if plan.file_edit then dialog.output[#dialog.output] else plan.title .. ": done" })
+	end
 	-- Whatever happened, the inventory may differ now: read it again rather than infer it.
-	if S.selected and string.sub(S.selected, 1, 5) == "task:" then S.selected, S.task_src = nil, nil end
-	invalidate(S)
-	tern.kv.set("mise.changed", tern.now())
-	S.seen_stamp = tern.kv.get("mise.changed")
-	Store.ensure(S)
-	if dialog.plan.id == "setting" then S.settings_epoch = (S.settings_epoch or 0) + 1 end
+	S.changed_seen = tern.now()
+	tern.kv.set("mise.changed", S.changed_seen)
+	Store.refresh(S)
+end
+
+-- Claims the change that runs inside this panel, or says in the dialog what it has to wait for.
+local function claim(S, dialog: any): boolean
+	local plan = dialog.plan
+	local kind = Model.job_kind(plan.id, plan.bump)
+	local other = Model.conflict(kind, Store.jobs())
+	if other then
+		dialog.warning = other.title .. " is still running, and mise would mix the two up. Try again when it is done."
+		redraw(S)
+		return false
+	end
+	dialog.warning = nil
+	dialog.phase, dialog.output = "running", {}
+	S.running = dialog
+	tern.kv.set("mise.panelJob", { id = Store.new_id(), kind = kind, op = plan.id, title = plan.title, state = "running", at = now_s(), panel = true })
 	redraw(S)
+	return true
+end
+
+-- Hands a command to the window half, which runs it in a terminal once nothing it clashes with is running.
+local function run_in_terminal(S, job: { op: string, title: string, args: { string }, cwd: string?, bump: boolean?, task: string? })
+	effect(S, "run", {
+		op = job.op, title = job.title, args = tern.json.encode(job.args), cwd = job.cwd or Cli.neutral_cwd(),
+		bump = if job.bump then "1" else nil, task = job.task,
+	})
 end
 
 local function run_plan(S)
@@ -513,31 +687,20 @@ local function run_plan(S)
 		redraw(S)
 		return
 	end
-	if not lock_free(S) then
-		dialog.warning = "Another mise change is running in a Tern window. Wait for it to finish."
+	if TERMINAL_OPS[plan.id] and Model.option("runin", tern.kv.get) == "terminal" then
+		S.dialog = nil
+		run_in_terminal(S, { op = plan.id, title = plan.title, args = plan.argv, cwd = plan.cwd, bump = plan.bump })
 		redraw(S)
 		return
 	end
+	if not claim(S, dialog) then return end
 	if plan.file_edit then
 		Store.run_file_edit(S, dialog)
 		return
 	end
-	local argv = table.clone(plan.argv)
-	if plan.id == "upgrade" then
-		-- Rebuild so the keep-old toggle in the dialog decides the final flags.
-		local rebuilt = Plan.upgrade(plan.cwd, plan.tools or {}, { bump = plan.bump, keep_old = dialog.keep_old, min_age = plan.min_age }, Cli.caps)
-		argv = rebuilt.argv
-		plan.argv = argv
-	end
-	dialog.phase = "running"
-	dialog.output = {}
-	S.running = dialog
-	take_lock(S, plan.id)
-	redraw(S)
-	dialog.handle = Cli.exec(argv, { cwd = plan.cwd }, {
+	dialog.handle = Cli.exec(plan.argv, { cwd = plan.cwd }, {
 		line = function(text: string)
-			local clean = Redaction.text(text)
-			table.insert(dialog.output, clean)
+			table.insert(dialog.output, Redaction.text(text))
 			if #dialog.output > OUTPUT_LINES then table.remove(dialog.output, 1) end
 			redraw(S)
 		end,
@@ -547,15 +710,17 @@ local function run_plan(S)
 	})
 end
 
+-- Runs a change whose command the user already saw: no review in between.
+local function run_now(S, plan: any)
+	plan.dry = nil
+	S.dialog = { kind = "plan", plan = plan, phase = "review", output = {} }
+	run_plan(S)
+end
+
 -- Writes a reviewed task edit, has mise read the result back, restores the file when mise cannot.
 function Store.run_file_edit(S, dialog: any)
 	local plan = dialog.plan
 	local fe = plan.file_edit
-	dialog.phase = "running"
-	dialog.output = {}
-	S.running = dialog
-	take_lock(S, plan.id)
-	redraw(S)
 	local started = tern.now()
 	local function done(ok: boolean, message: string)
 		table.insert(dialog.output, message)
@@ -577,160 +742,141 @@ function Store.run_file_edit(S, dialog: any)
 		return
 	end
 	local function check_back()
-	Cli.run("tasks_check", { cwd = plan.cwd }, function(result)
-		local present = false
-		if result.ok then
-			for _, t in Model.list(result.value) do
-				if type(t) == "table" and t.name == fe.name then present = true end
+		Cli.run("tasks_check", { cwd = plan.cwd }, function(result)
+			local present = false
+			if result.ok then
+				for _, t in Model.list(result.value) do
+					if type(t) == "table" and t.name == fe.name then present = true end
+				end
 			end
-		end
-		local wanted = fe.kind ~= "delete"
-		if result.ok and present == wanted then
-			done(true, (if fe.kind == "create" then "Created " elseif wanted then "Saved " else "Deleted ") .. fe.name .. ". mise reads it back fine.")
-		else
-			pcall(tern.fs.write, fe.path, fe.before)
-			local reason = if result.ok then "mise does not list the task after the change" else (result.error.stderr_tail or result.error.message)
-			done(false, "mise could not read the result, so the file was restored. " .. tostring(reason))
-		end
-	end)
-	end
-	if fe.new_file then
-		-- A config mise has not seen is untrusted until it is told otherwise; the user reviewed the content above.
-		Cli.run("trust_path", { cwd = plan.cwd, path = fe.path }, function(trusted)
-			if not trusted.ok then
-				pcall(tern.fs.write, fe.path, "")
-				done(false, "mise would not trust the new file, so it was emptied. " .. tostring(trusted.error.stderr_tail or trusted.error.message))
-				return
+			local wanted = fe.kind ~= "delete"
+			if result.ok and present == wanted then
+				if fe.kind == "create" then S.task = fe.name end
+				done(true, (if fe.kind == "create" then "Created " elseif wanted then "Saved " else "Deleted ") .. fe.name .. ". mise reads it back fine.")
+			else
+				pcall(tern.fs.write, fe.path, fe.before)
+				local reason = if result.ok then "mise does not list the task after the change" else (result.error.stderr_tail or result.error.message)
+				done(false, "mise could not read the result, so the file was restored. " .. tostring(reason))
 			end
-			check_back()
 		end)
-	else
-		check_back()
 	end
+	if not fe.new_file then
+		check_back()
+		return
+	end
+	-- A config mise has not seen is untrusted until it is told otherwise; the user reviewed the content above.
+	Cli.run("trust_path", { cwd = plan.cwd, path = fe.path }, function(trusted)
+		if not trusted.ok then
+			pcall(tern.fs.write, fe.path, "")
+			done(false, "mise would not trust the new file, so it was emptied. " .. tostring(trusted.error.stderr_tail or trusted.error.message))
+			return
+		end
+		check_back()
+	end)
 end
 
 local function cancel_run(S)
 	local dialog = S.dialog
-	if dialog and dialog.phase == "running" and dialog.handle then
-		dialog.handle.kill()
+	if dialog.handle then
 		dialog.cancelled = true
+		dialog.handle.kill()
 	end
 end
 
--- Tool selection helpers ------------------------------------------------------------------------------------------
+-- Upgrade ------------------------------------------------------------------------------------------------------------
 
--- Tools that can be upgraded in the current scope: { tool, installed, to, source }.
-function Store.upgrade_candidates(S): { any }
-	local rows = Store.tool_rows(S)
-	local out = {}
-	if not rows then return out end
-	local seen = {}
-	for _, r in rows.requested do
-		if r.status.text == "Update" and not seen[r.tool] then
+-- What the open upgrade dialog offers: rows with a newer version, each with `picked`. nil while they are read.
+function Store.upgrade_list(S): { any }?
+	local d = S.dialog
+	local plain = Store.data(S, outdated_key(d.scope))
+	if not plain then return nil end
+	local rows = Store.rows(S, d.scope, if d.bump then d.od else nil)
+	if not rows then return nil end
+	local out, seen = {}, {}
+	for _, r in rows do
+		if r.state == "update" and not seen[r.tool] then
 			seen[r.tool] = true
-			table.insert(out, { tool = r.tool, installed = r.version, to = r.update_to, bump = r.bump_to, request = r.requested, source = r.source_path })
+			r.picked = d.picked[r.tool]
+			if r.picked == nil then
+				-- Raising the versions finds more tools; those wait to be chosen.
+				local known = plain[r.tool] and plain[r.tool].update
+				r.picked = known and (d.want == nil or d.want == r.tool or (d.want == "@here" and r.here) or (d.want == "@global" and not r.here)) or false
+			end
+			table.insert(out, r)
 		end
 	end
 	return out
 end
 
-local function missing_here(S): { any }
-	local rows = Store.tool_rows(S)
-	local out = {}
-	for _, r in (rows and rows.requested) or {} do if r.status.text == "Missing" then table.insert(out, r) end end
-	return out
+-- The plan of the open upgrade dialog, or nil when nothing is picked.
+function Store.upgrade_plan(S): any
+	local d, tools = S.dialog, {}
+	for _, r in Store.upgrade_list(S) or {} do if r.picked then table.insert(tools, r.tool) end end
+	if #tools == 0 then return nil end
+	local cwd = if d.scope == "global" or not S.cwd then Cli.neutral_cwd() else S.cwd
+	local plan = Plan.upgrade(cwd, tools, { bump = d.bump, keep_old = d.keep_old }, Cli.caps)
+	plan.bump = d.bump or nil
+	return plan
 end
-Store.missing_here = missing_here
 
--- Actions -----------------------------------------------------------------------------------------------------------
-
-local function recent_add(S, name: string)
-	if not S.cwd then return end
-	local key = Store.project_key(S.cwd)
-	local list = S.recent[key] or {}
-	local out = { name }
-	for _, n in list do
-		if n ~= name and #out < 3 then table.insert(out, n) end
-	end
-	S.recent[key] = out
-	tern.kv.set("mise.recent", S.recent)
+local function toggle_bump(S, dialog: any)
+	dialog.bump = not dialog.bump
+	if not dialog.bump or dialog.od then return end
+	dialog.loading = true
+	Cli.run("outdated", { scope = if dialog.scope == "global" then "global" else "merged", cwd = S.cwd, bump = true }, function(result)
+		dialog.loading = false
+		if result.ok then dialog.od = Model.parse_outdated(result.value)
+		else dialog.bump, dialog.error = false, "mise could not look for newer versions: " .. tostring(result.error.message) end
+		redraw(S)
+	end)
 end
+
+-- Add ----------------------------------------------------------------------------------------------------------------
 
 local function open_add(S)
-	S.dialog = { kind = "add", target = if S.scope == "global" then "global" else "project", pin = false, error = nil }
-	if not Store.data(S, "registry") and not S.registry_loading then
-		S.registry_loading = true
-		Cli.run("registry", {}, function(result)
-			S.registry_loading = false
-			if result.ok then
-				local names = {}
-				for _, e in Model.list(result.value) do
-					if type(e) == "table" and type(e.short) == "string" then
-						table.insert(names, { short = e.short, backends = Model.list(e.backends), description = e.description })
-					end
+	S.dialog = { kind = "add", target = if S.scope == "global" and S.tab == "tools" or not S.cwd then "global" else "project", pin = false }
+	if Store.data(S, "registry") or S.registry_loading then return end
+	S.registry_loading = true
+	Cli.run("registry", {}, function(result)
+		S.registry_loading = false
+		if result.ok then
+			local names = {}
+			for _, e in Model.list(result.value) do
+				if type(e) == "table" and type(e.short) == "string" then
+					table.insert(names, { short = e.short, description = e.description })
 				end
-				table.sort(names, function(a, b) return a.short < b.short end)
-				S.ds.registry = { status = "ok", value = names }
-			else
-				S.ds.registry = { status = "error", error = result.error }
 			end
-			redraw(S)
-		end)
-	end
-	redraw(S)
+			table.sort(names, function(a, b) return a.short < b.short end)
+			S.ds.registry = { status = "ok", value = names }
+		else
+			S.ds.registry = { status = "error", error = result.error }
+		end
+		redraw(S)
+	end)
 end
 
--- A tool reference typed in the Add field -> a `use` plan (the reference is passed through unchanged).
-local function submit_add(S, text: string)
+-- Registry tools whose name holds `text`, the ones that start with it first.
+function Store.registry_hits(S, text: string, limit: number): { any }
+	local q = string.lower(text)
+	local starts, holds = {}, {}
+	if q == "" or string.find(q, "[@:%s]") then return starts end
+	for _, e in Store.data(S, "registry") or {} do
+		local at = string.find(e.short, q, 1, true)
+		if at then table.insert(if at == 1 then starts else holds, e) end
+	end
+	for _, e in holds do table.insert(starts, e) end
+	return table.move(starts, 1, math.min(limit, #starts), 1, {})
+end
+
+-- The plan of the open Add dialog for a typed reference, passed through unchanged; else nil and what is wrong with it.
+function Store.add_plan(S, text: string): (any, string?)
 	local spec = string.match(text, "^%s*(.-)%s*$")
-	if spec == "" then
-		S.dialog.error = "Enter a tool name or reference, like node@22 or github:owner/tool."
-		redraw(S)
-		return
-	end
-	if string.find(spec, "%s") then
-		S.dialog.error = "A tool reference has no spaces."
-		redraw(S)
-		return
-	end
-	local target = S.dialog.target
-	if not S.cwd and target == "project" then
-		S.dialog.error = "No folder is in focus; choose Global or focus a terminal."
-		redraw(S)
-		return
-	end
-	local plan = Plan.use(S.cwd or Cli.neutral_cwd(), spec, target, { pin = S.dialog.pin }, Cli.caps)
-	open_plan(S, plan, "add")
+	if spec == "" then return nil, "Enter a tool name or reference, like node@22 or github:owner/tool." end
+	if string.find(spec, "%s") then return nil, "A tool reference has no spaces." end
+	return Plan.use(if S.dialog.target == "global" then Cli.neutral_cwd() else S.cwd, spec, S.dialog.target, { pin = S.dialog.pin }, Cli.caps), nil
 end
 
-local function open_upgrade(S, preselect: string?)
-	local cands = Store.upgrade_candidates(S)
-	local picked = {}
-	for _, c in cands do picked[c.tool] = preselect == nil or preselect == c.tool end
-	S.dialog = { kind = "upgrade", picked = picked, bump = false, keep_old = false }
-	if S.tab ~= "tools" then S.tab = "tools" end
-	redraw(S)
-end
-
-local function build_upgrade(S)
-	local tools = {}
-	for _, c in Store.upgrade_candidates(S) do
-		if S.dialog.picked[c.tool] then table.insert(tools, c.tool) end
-	end
-	if #tools == 0 then
-		S.dialog.error = "Select at least one tool."
-		redraw(S)
-		return
-	end
-	local plan = Plan.upgrade(S.cwd or Cli.neutral_cwd(), tools, { bump = S.dialog.bump, keep_old = S.dialog.keep_old }, Cli.caps)
-	plan.tools, plan.bump = tools, S.dialog.bump
-	open_plan(S, plan, "upgrade")
-	S.dialog.keep_old = S.dialog.from_keep or false
-end
-
-local function task_run_data(S, name: string, args: string)
-	return { name = name, args = args, cwd = S.cwd, exe = Cli.exe }
-end
+-- Actions -----------------------------------------------------------------------------------------------------------
 
 -- Splits typed arguments into separate argv entries; double or single quotes group words.
 function Store.split_args(text: string): { string }
@@ -751,180 +897,214 @@ function Store.split_args(text: string): { string }
 	return out
 end
 
-local function select_row(S, id: string?)
-	S.cursor = id
-	S.selected = if S.selected == id then nil else id
+-- The argv of `mise run`, without the executable.
+function Store.task_args(name: string, typed: string): { string }
+	local args = { "run", name }
+	local extra = Store.split_args(typed)
+	if #extra > 0 then table.insert(args, "--") end
+	return table.move(extra, 1, #extra, #args + 1, args)
 end
+
+-- Runs a task in a terminal; `typed` is what the user entered as arguments, "" for none.
+function Store.run_task(S, name: string, typed: string)
+	if not Store.task(S, name) then
+		effect(S, "toast", { level = "error", text = name .. " is no longer defined in this folder" })
+		return
+	end
+	run_in_terminal(S, { op = "run", title = name, args = Store.task_args(name, typed), cwd = S.cwd, task = name })
+end
+
+local function show(S, tab: string)
+	S.tab = if table.find(Store.TABS, tab) then tab else "home"
+	S.cursor, S.selected = nil, nil
+	Store.ensure(S)
+end
+
+-- "tools:missing", "tasks:local" or "tasks": a screen and how it is filtered.
+local function go(S, target: string)
+	local tab, how = string.match(target, "^(%w+):?(.*)$")
+	S.filters[tab] = ""
+	if tab == "tools" then
+		S.scope = if how == "local" or how == "global" then how else "merged"
+		S.view = if how == "missing" or how == "updates" then how else "all"
+	elseif tab == "tasks" then
+		S.task_filter = if how == "" then "all" else how
+	end
+	show(S, tab)
+end
+
+local function find_history(S, id: string): any
+	for _, h in S.history do if h.id == id then return h end end
+	return nil
+end
+
+-- Actions that only a dialog of one kind answers.
+local DIALOG = {}
+
+DIALOG.add = {
+	["add.target"] = function(_, d, value) d.target = value end,
+	["add.pin"] = function(_, d) d.pin = not d.pin end,
+}
+DIALOG.upgrade = {
+	["upgrade.pick"] = function(S, d, value)
+		for _, r in Store.upgrade_list(S) or {} do if r.tool == value then d.picked[value] = not r.picked end end
+	end,
+	["upgrade.group"] = function(S, d, value) -- "here" or "global": all of them, or none when all are picked
+		local group, all = {}, true
+		for _, r in Store.upgrade_list(S) or {} do
+			if r.here == (value == "here") then
+				table.insert(group, r.tool)
+				all = all and r.picked
+			end
+		end
+		for _, tool in group do d.picked[tool] = not all end
+	end,
+	["upgrade.bump"] = toggle_bump,
+	["upgrade.keep"] = function(_, d) d.keep_old = not d.keep_old end,
+	["upgrade.run"] = function(S)
+		local plan = Store.upgrade_plan(S)
+		if plan then run_now(S, plan) end
+	end,
+}
+DIALOG.remove = {
+	["remove.config"] = function(S, d)
+		local r = d.row
+		open_plan(S, Plan.unuse(S.cwd or Cli.neutral_cwd(), r.tool, r.requested or r.version, r.source_path, Cli.caps))
+	end,
+	["remove.uninstall"] = function(S, d)
+		local r = d.row
+		d.error = Plan.uninstall_guard(Store.data(S, "current") or {}, r.tool, r.version)
+		if not d.error then open_plan(S, Plan.uninstall(S.cwd or Cli.neutral_cwd(), r.tool, r.version, Cli.caps)) end
+	end,
+}
+DIALOG.plan = {
+	["plan.run"] = run_plan,
+	["plan.back"] = function(S, d) if d.phase == "review" then S.dialog = d.return_to end end,
+	["plan.copy"] = function(S, d) effect(S, "copy", { text = Plan.command_text(Cli.exe, d.plan.argv) }) end,
+}
+DIALOG.taskform = {
+	["taskform.adv"] = function(_, d) d.advanced = not d.advanced end,
+	["taskform.bool"] = function(_, d, value) d.bools[value] = not d.bools[value] end,
+	["taskform.file"] = function(_, d) d.as_file = not d.as_file end,
+	["taskform.source"] = function(_, d) d.show_source = not d.show_source end,
+}
+
+local ACTIONS = {
+	tab = show,
+	go = go,
+	view = function(S, value) S.view, S.cursor, S.selected = value, nil, nil end,
+	scope = function(S, value)
+		S.scope, S.cursor, S.selected = value, nil, nil
+		tern.kv.set("mise.scope", value)
+		Store.ensure(S)
+	end,
+	shut = function(S, value) S.shut[value] = not S.shut[value] or nil end,
+	select = function(S, value)
+		S.cursor = value
+		S.selected = if S.selected == value then nil else value
+	end,
+	refresh = function(S) Store.refresh(S) end,
+	["load.outdated"] = function(S) load(S, outdated_key(S.scope), true) end,
+	["doctor.run"] = function(S) load(S, "doctor", true) end,
+	["drift.hide"] = function(S) tern.kv.set("mise.driftHidden", Store.drift_signature(S)) end,
+	["folder.stay"] = function(S) S.pinned_cwd = S.cwd end,
+	["folder.follow"] = function(S)
+		S.pinned_cwd = nil
+		Store.follow(S)
+	end,
+
+	-- Jobs
+	["job.show"] = function(S, value) effect(S, "job.show", { id = value }) end,
+	["job.stop"] = function(S, value) effect(S, "job.stop", { id = value }) end,
+	["job.dismiss"] = function(S, value) effect(S, "job.dismiss", { id = value }) end,
+
+	-- Tools
+	add = open_add,
+	["install.missing"] = function(S)
+		-- Merged is what a plain `mise install` covers here; the local list names its own tools.
+		local names
+		if S.scope == "local" and S.tab == "tools" then
+			names = {}
+			for _, r in Store.rows(S, "local") or {} do
+				if r.state == "missing" then table.insert(names, r.tool .. "@" .. (r.requested or r.version)) end
+			end
+		end
+		run_now(S, Plan.install(if S.scope == "global" and S.tab == "tools" or not S.cwd then Cli.neutral_cwd() else S.cwd, names, Cli.caps))
+	end,
+	["install.one"] = function(S, value)
+		local r = Store.find_row(S, value)
+		if r then run_now(S, Plan.install(S.cwd or Cli.neutral_cwd(), { r.tool .. "@" .. (r.requested or r.version) }, Cli.caps)) end
+	end,
+	-- value: a tool, "@here", "@global", or nothing for all of them.
+	["upgrade.review"] = function(S, value)
+		S.dialog = { kind = "upgrade", scope = if S.tab == "tools" and S.scope == "global" or not S.cwd then "global" else "merged",
+			want = value, picked = {}, bump = false, keep_old = false }
+		Store.ensure(S)
+	end,
+	["remove.open"] = function(S, value)
+		local row = Store.find_row(S, value)
+		if row then S.dialog = { kind = "remove", row = row } end
+	end,
+	trust = function(S, value) open_plan(S, Plan.trust(S.cwd or Cli.neutral_cwd(), value)) end,
+	prune = function(S) open_plan(S, Plan.prune(S.cwd or Cli.neutral_cwd(), Cli.caps)) end,
+	open = function(S, value)
+		local path, line = string.match(value, "^(.*)&line=(%d+)$")
+		effect(S, "edit", { path = path or value, line = line })
+	end,
+
+	-- Tasks
+	["task.filter"] = function(S, value) S.task_filter, S.task, S.cursor = value, nil, nil end,
+	["task.select"] = function(S, value) S.task, S.cursor = value, "task:" .. value end,
+	["task.close"] = function(S) S.task, S.cursor = false, nil end,
+	["task.open"] = function(S, value)
+		go(S, "tasks")
+		S.task, S.cursor = value, "task:" .. value
+	end,
+	["task.run"] = function(S, value) Store.run_task(S, value, "") end,
+	["task.new"] = function(S) Store.open_taskform(S, "create", nil) end,
+	["task.edit"] = function(S, value) Store.open_taskform(S, "edit", value) end,
+	["task.delete"] = function(S, value) Store.delete_task(S, value) end,
+
+	-- Activity
+	activity = function(S, value) S.activity, S.selected = value, nil end,
+	["history.again"] = function(S, value)
+		local h = find_history(S, value)
+		if h and h.args then
+			run_in_terminal(S, { op = h.op, title = h.title, args = h.args, cwd = h.cwd, bump = h.bump, task = if h.op == "run" then h.title else nil })
+		end
+	end,
+
+	-- Settings
+	["settings.tab"] = function(S, value)
+		S.settings_tab = value
+		Store.ensure(S)
+	end,
+	option = function(S, value)
+		local name, choice = string.match(value, "^(%w+):(%w+)$")
+		local def = name and Model.BAR[name]
+		if def and table.find(def.values, choice) then
+			tern.kv.set(def.key, choice)
+			effect(S, "bar", {})
+		end
+	end,
+	["setting.edit"] = function(S, value) S.dialog = { kind = "setting", key = value } end,
+	["setting.reset"] = function(S, value) open_plan(S, Plan.setting_unset(S.cwd or Cli.neutral_cwd(), value)) end,
+	["exe.choose"] = function(S) effect(S, "choose_exe", {}) end,
+}
 
 function Store.dispatch(S, act: string, value: string?)
 	local dialog = S.dialog
-	if act == "tab" then
-		S.tab = value or "tools"
-		-- Choosing Tools or Tasks closes the More row; choosing one of its pages keeps it open.
-		S.more = S.tab == "overview" or S.tab == "config" or S.tab == "activity" or S.tab == "settings"
-		S.cursor, S.selected = nil, nil
-		Store.ensure(S)
-	elseif act == "drift.hide" then
-		tern.kv.set("mise.driftHidden", Store.drift_signature(S))
-	elseif act == "more" then
-		S.more = not S.more
-		-- Closing the row while on one of its pages goes back to Tools: the page would otherwise lose its menu.
-		if not S.more and (S.tab == "overview" or S.tab == "config" or S.tab == "activity" or S.tab == "settings") then
-			Store.dispatch(S, "tab", "tools")
-		end
-	elseif act == "scope" then
-		if value == "global" or value == "local" or value == "merged" then
-			S.scope = value
-			tern.kv.set("mise.scope", value)
-			S.cursor, S.selected = nil, nil
-			Store.ensure(S)
-		end
-	elseif act == "status_filter" then
-		S.status_filter = if S.status_filter == value then nil else value
-	elseif act == "refresh" then
-		Store.refresh(S)
+	if act == "dialog.close" then
+		if dialog and dialog.phase == "running" then cancel_run(S) else close_dialog(S) end
 		return
-	elseif act == "select" and value then
-		select_row(S, value)
-	elseif act == "close" or act == "dialog.close" then
-		if dialog and dialog.kind == "plan" and dialog.phase == "running" then cancel_run(S) else close_dialog(S) end
+	end
+	local own = dialog and DIALOG[dialog.kind] and DIALOG[dialog.kind][act]
+	if own then
+		own(S, dialog, value)
+	elseif ACTIONS[act] then
+		ACTIONS[act](S, value)
+	else
 		return
-	elseif act == "add" then
-		open_add(S)
-		return
-	elseif act == "add.target" and dialog and dialog.kind == "add" then
-		dialog.target = value
-	elseif act == "add.pin" and dialog and dialog.kind == "add" then
-		dialog.pin = not dialog.pin
-	elseif act == "add.pick" and dialog and dialog.kind == "add" and value then
-		dialog.picked_text = value
-	elseif act == "install.missing" then
-		local rows = missing_here(S)
-		local plan = Plan.install(S.cwd or Cli.neutral_cwd(), nil, Cli.caps)
-		open_plan(S, plan, "tools")
-		return
-	elseif act == "upgrade.review" then
-		open_upgrade(S, value)
-		return
-	elseif act == "upgrade.pick" and dialog and dialog.kind == "upgrade" and value then
-		dialog.picked[value] = not dialog.picked[value]
-	elseif act == "upgrade.all" and dialog and dialog.kind == "upgrade" then
-		local all_on = true
-		for _, c in Store.upgrade_candidates(S) do if not dialog.picked[c.tool] then all_on = false end end
-		for _, c in Store.upgrade_candidates(S) do dialog.picked[c.tool] = not all_on end
-	elseif act == "upgrade.bump" and dialog and dialog.kind == "upgrade" then
-		dialog.bump = not dialog.bump
-		if dialog.bump then
-			-- Bump candidates need the bump-aware outdated read.
-			S.bump_loading = true
-			Cli.run("outdated", { scope = S.scope, cwd = S.cwd, bump = true }, function(result)
-				S.bump_loading = false
-				if result.ok then
-					S.ds[outdated_key(S)] = { status = "ok", value = Model.parse_outdated(result.value), at = now_s() }
-				end
-				redraw(S)
-			end)
-		end
-	elseif act == "upgrade.keep" and dialog and (dialog.kind == "upgrade" or dialog.kind == "plan") then
-		dialog.keep_old = not dialog.keep_old
-	elseif act == "upgrade.preview" and dialog and dialog.kind == "upgrade" then
-		build_upgrade(S)
-		return
-	elseif act == "remove.open" and value then
-		local row = Store.find_row(S, value)
-		if row then S.dialog = { kind = "remove", row = row } end
-	elseif act == "remove.config" and dialog and dialog.kind == "remove" then
-		local r = dialog.row
-		if not r.source_path then
-			dialog.error = "This request does not come from an editable config file."
-		else
-			open_plan(S, Plan.unuse(S.cwd or Cli.neutral_cwd(), r.tool, r.requested or r.version, r.source_path, Cli.caps), "remove")
-		end
-		return
-	elseif act == "remove.uninstall" and dialog and dialog.kind == "remove" then
-		local r = dialog.row
-		local guard = Plan.uninstall_guard(Store.data(S, "current") or {}, r.tool, r.version)
-		if guard then
-			dialog.error = guard
-		else
-			open_plan(S, Plan.uninstall(S.cwd or Cli.neutral_cwd(), r.tool, r.version, Cli.caps), "remove")
-		end
-		return
-	elseif act == "trust" and value then
-		open_plan(S, Plan.trust(S.cwd or Cli.neutral_cwd(), value), "trust")
-		return
-	elseif act == "prune" then
-		open_plan(S, Plan.prune(S.cwd or Cli.neutral_cwd(), Cli.caps), "prune")
-		return
-	elseif act == "plan.run" then
-		run_plan(S)
-		return
-	elseif act == "plan.back" and dialog and dialog.kind == "plan" and dialog.phase == "review" then
-		local from = dialog.from
-		S.dialog = nil
-		if dialog.return_to then S.dialog = dialog.return_to
-		elseif from == "add" then open_add(S) elseif from == "upgrade" then open_upgrade(S) end
-		redraw(S)
-		return
-	elseif act == "plan.copy" and dialog and dialog.kind == "plan" then
-		effect(S, "copy", { text = Plan.command_text(Cli.exe, dialog.plan.argv) })
-		return
-	elseif act == "open" and value then
-		local path, line = string.match(value, "^(.*)&line=(%d+)$")
-		effect(S, "edit", { path = path or value, line = line })
-		return
-	elseif act == "task.open" and value then
-		S.dialog = { kind = "task", name = value, args_error = nil }
-		redraw(S)
-		return
-	elseif act == "task.select" and value then
-		Store.select_task(S, value)
-	elseif act == "task.new" then
-		Store.open_taskform(S, "create", nil)
-		return
-	elseif act == "task.edit" and value then
-		Store.open_taskform(S, "edit", value)
-		return
-	elseif act == "task.delete" and value then
-		Store.delete_task(S, value)
-		return
-	elseif act == "taskform.adv" and dialog and dialog.kind == "taskform" then
-		dialog.advanced = not dialog.advanced
-	elseif act == "taskform.bool" and dialog and dialog.kind == "taskform" and value then
-		dialog.bools[value] = not dialog.bools[value]
-	elseif act == "taskform.file" and dialog and dialog.kind == "taskform" then
-		dialog.as_file = not dialog.as_file
-	elseif act == "taskform.source" and dialog and dialog.kind == "taskform" then
-		dialog.show_source = not dialog.show_source
-	elseif act == "widget.mode" and value then
-		tern.kv.set("mise.widgetMode", value)
-	elseif act == "widget.show" and value then
-		tern.kv.set("mise.widgetShow", value)
-	elseif act == "tool.versions" then
-		-- reserved
-	elseif act == "setting.edit" and value then
-		S.dialog = { kind = "setting", key = value }
-	elseif act == "setting.reset" and value then
-		open_plan(S, Plan.setting_unset(S.cwd or Cli.neutral_cwd(), value), "settings")
-		return
-	elseif act == "reveal" and value then
-		S.revealed[value] = not S.revealed[value]
-	elseif act == "exe.choose" then
-		effect(S, "choose_exe", {})
-		return
-	elseif act == "pause" then
-		S.reads_paused = not S.reads_paused
-		tern.kv.set("mise.readsPaused", S.reads_paused)
-		if not S.reads_paused then Store.refresh(S) return end
-	elseif act == "net" then
-		S.network_reads = if S.network_reads == "on-view" then "manual" else "on-view"
-		tern.kv.set("mise.networkReads", S.network_reads)
-	elseif act == "load.outdated" then
-		load(S, outdated_key(S), true)
-	elseif act == "doctor.run" then
-		load(S, "doctor", true)
-	elseif act == "history.open" and value then
-		S.selected = value
 	end
 	redraw(S)
 end
@@ -949,17 +1129,6 @@ function Store.task_definition(S, name: string): any
 	if not block then return { path = task.source, reason = "Could not find [tasks." .. name .. "] in the file.", task = task } end
 	if block.kind == "inline" then return { path = task.source, reason = "inline", text = text, block = block, task = task } end
 	return { path = task.source, text = text, block = block, task = task }
-end
-
-function Store.select_task(S, name: string)
-	local id = "task:" .. name
-	S.cursor = id
-	if S.selected == id then
-		S.selected, S.task_src = nil, nil
-		return
-	end
-	S.selected = id
-	S.task_src = Store.task_definition(S, name)
 end
 
 local TASK_TEXT_KEYS = {}
@@ -1039,7 +1208,7 @@ function Store.delete_task(S, name: string)
 	local diff = {}
 	for _, l in def.block.lines do table.insert(diff, "- " .. l) end
 	local plan = Plan.file_edit(S.cwd or Cli.neutral_cwd(), def.path, name, "delete", def.text, after, diff)
-	open_plan(S, plan, "tasks")
+	open_plan(S, plan)
 end
 
 local function submit_taskform(S, fields: { [string]: string })
@@ -1059,7 +1228,7 @@ local function submit_taskform(S, fields: { [string]: string })
 		local run = preview.typed.values.run
 		if (run == nil or run == "") and not d.as_file then d.error = "Enter the command to run." redraw(S) return end
 		if d.as_file then
-			open_plan(S, Plan.task_add(S.cwd, name, preview.typed, true, Tasks.split_list), "taskform")
+			open_plan(S, Plan.task_add(S.cwd, name, preview.typed, true, Tasks.split_list))
 			return
 		end
 		-- mise's `tasks add` shell-quotes the command, which breaks anything with &&, quotes or several lines. The
@@ -1071,7 +1240,7 @@ local function submit_taskform(S, fields: { [string]: string })
 		local diff = {}
 		for _, l in preview.lines do table.insert(diff, "+ " .. l) end
 		local plan = Plan.file_edit(S.cwd, path, name, "create", text or "", body, diff, text == nil)
-		open_plan(S, plan, "taskform")
+		open_plan(S, plan)
 		return
 	end
 	if #preview.changes == 0 then
@@ -1081,27 +1250,21 @@ local function submit_taskform(S, fields: { [string]: string })
 	end
 	local newtext = Tasks.splice(d.def.block, preview.lines)
 	local plan = Plan.file_edit(S.cwd or Cli.neutral_cwd(), d.def.path, d.name, "edit", d.def.text, newtext, preview.diff)
-	open_plan(S, plan, "taskform")
+	open_plan(S, plan)
 end
 
--- Submit handlers called by the host with the dialog's field text.
-function Store.submit(S, fields: { [string]: string })
+-- Enter or a form's main button, with the text of the fields. Returns whether it did something.
+function Store.submit(S, fields: { [string]: string }): boolean
 	local dialog = S.dialog
-	if not dialog then return false end
-	if dialog.kind == "add" then
-		submit_add(S, fields.f_add or "")
+	if not dialog then
+		local task = S.tab == "tasks" and Store.current_task(S)
+		if not task then return false end
+		Store.run_task(S, task.name, fields.f_args or "")
 		return true
-	elseif dialog.kind == "task" then
-		local task = Store.task(S, dialog.name)
-		if not task then
-			dialog.args_error = "This task is no longer defined in this folder."
-			redraw(S)
-			return true
-		end
-		local args = fields.f_args or ""
-		recent_add(S, dialog.name)
-		effect(S, "task.run", task_run_data(S, dialog.name, args))
-		S.dialog = nil
+	end
+	if dialog.kind == "add" then
+		local plan, err = Store.add_plan(S, fields.f_add or "")
+		if plan then run_now(S, plan) else dialog.error = err end
 		redraw(S)
 		return true
 	elseif dialog.kind == "taskform" then
@@ -1114,7 +1277,7 @@ function Store.submit(S, fields: { [string]: string })
 			redraw(S)
 			return true
 		end
-		open_plan(S, Plan.setting(S.cwd or Cli.neutral_cwd(), dialog.key, v), "settings")
+		open_plan(S, Plan.setting(S.cwd or Cli.neutral_cwd(), dialog.key, v))
 		return true
 	elseif dialog.kind == "plan" and dialog.phase == "review" then
 		run_plan(S)
@@ -1131,26 +1294,6 @@ function Store.setting(S, key: string): any
 		node = node[part]
 	end
 	return node
-end
-
--- Overview: stat tiles from the loaded data.
-function Store.stats(S): { [string]: any }
-	local current = Store.data(S, "current") or {}
-	local all = Store.data(S, "all") or {}
-	local missing, active = 0, 0
-	for _, r in current do
-		if not r.installed then missing += 1 end
-		if r.active then active += 1 end
-	end
-	local installed = 0
-	for _, r in all do if r.installed then installed += 1 end end
-	local od = Store.data(S, "outdated_merged")
-	local updates
-	if od then
-		updates = 0
-		for _, e in od do if e.update then updates += 1 end end
-	end
-	return { installed = installed, requested = #current, active = active, missing = missing, updates = updates }
 end
 
 return Store
