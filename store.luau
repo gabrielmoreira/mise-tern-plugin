@@ -421,14 +421,12 @@ function Store.home_hits(S): { tasks: { any }, tools: { any } }
 	return { tasks = pick(tasks), tools = pick((Store.rows(S, "merged")) or {}) }
 end
 
--- The folder's own tools, those that are missing first (with the global ones a folder needs and lacks).
+-- The folder's own tools, those that are missing first.
 function Store.home_tools(S): { any }?
-	local rows = Store.rows(S, "merged")
+	local rows = Store.rows(S, "local")
 	if not rows then return nil end
 	local missing, rest = {}, {}
-	for _, r in rows do
-		if r.state == "missing" then table.insert(missing, r) elseif r.here then table.insert(rest, r) end
-	end
+	for _, r in rows do table.insert(if r.state == "missing" then missing else rest, r) end
 	return table.move(rest, 1, #rest, #missing + 1, missing)
 end
 
@@ -920,13 +918,15 @@ local function show(S, tab: string)
 	Store.ensure(S)
 end
 
--- "tools:missing", "tasks:local" or "tasks": a screen and how it is filtered.
+-- "tools:missing", "tools:local.updates", "tasks:local" or "tasks": a screen and how it is filtered.
 local function go(S, target: string)
 	local tab, how = string.match(target, "^(%w+):?(.*)$")
 	S.filters[tab] = ""
 	if tab == "tools" then
-		S.scope = if how == "local" or how == "global" then how else "merged"
-		S.view = if how == "missing" or how == "updates" then how else "all"
+		S.scope, S.view = "merged", "all"
+		for word in string.gmatch(how, "%w+") do
+			if word == "local" or word == "global" then S.scope = word elseif word == "missing" or word == "updates" then S.view = word end
+		end
 	elseif tab == "tasks" then
 		S.task_filter = if how == "" then "all" else how
 	end

@@ -14,7 +14,7 @@ mkdirSync(out, { recursive: true });
 const root = join(process.env.DEMO_BASE ?? tmpdir(), "projects");
 const w = new MiseWorld(undefined, root);
 
-w.write("cfg/config.toml", '[tools]\nripgrep = "14"\n');
+w.write("cfg/config.toml", '[tools]\nripgrep = "14"\nbat = "0.24.0"\n');
 const proj = w.project("acme-web", `[tools]
 node = "22"
 jq = "1.6"
@@ -93,6 +93,8 @@ try {
   s.run("plugin.mise.open");
   await until("the project screen", () => nodes("[data-role^='mise.btn:go=tasks']").length > 0);
   if (nodes("[data-role='mise.btn:drift.hide']").length) await click("drift.hide");
+  // Where the bar was clicked is over a row now: its tooltip would show the machine's paths.
+  s.ctl("hover [data-role='mise.screen']");
   await sleep(1500);
   await shot("home");
   await click("tab=tools");

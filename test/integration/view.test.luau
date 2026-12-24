@@ -110,7 +110,52 @@ settled(S)
 Lib.section("the project screen")
 local out = render(S, "home")
 check("names the folder", has_text(out, "app"))
-check("its counters lead to the lists", acts(out, "go=tools:missing") and acts(out, "go=tools:updates") and acts(out, "go=tasks:local") and acts(out, "go=tools:global"))
+check("its counters lead to the lists", acts(out, "go=tools:local") and acts(out, "go=tools:local.updates") and acts(out, "go=tasks:local") and acts(out, "go=tools:global"))
+-- jq is this folder's, shfmt only the global config's, and neither is installed.
+local function count(o, label: string): string?
+	local at = table.find(o.text, label)
+	return if at then o.text[at - 1] else nil
+end
+eq("the first counter is about this folder", count(out, "local tool"), "1")
+check("a global tool is not listed as this folder's", not table.find(out.roles, "mise.tool:shfmt") and not has_text(out, "shfmt"))
+check("what the folder misses is one click away", acts(out, "go=tools:local.missing"))
+check("what is missing globally has its own line", has_text(out, "Global: 1 missing") and acts(out, "go=tools:global.missing"))
+do
+	local before = { current = S.ds.current, global = S.ds.global, outdated_merged = S.ds.outdated_merged }
+	local function put(key: string, value) local d = table.clone(before[key]); d.status, d.value = "ok", value; S.ds[key] = d end
+	local GLOBAL_FILE = w.env.MISE_GLOBAL_CONFIG_FILE
+	local function rec(tool: string, path: string, installed: boolean) return { tool = tool, version = "1.0.0", requested = "1", installed = installed, active = true, source_path = path } end
+	local function newer(...) local o = {}; for _, t in { ... } do o[t] = { update = true, current = "1.0.0", latest = "1.1.0" } end; return o end
+	local g = { rec("fd", GLOBAL_FILE, true), rec("bat", GLOBAL_FILE, true), rec("gone", GLOBAL_FILE, false) }
+	put("global", g)
+	put("current", { rec("node", proj .. "/mise.toml", true), rec("deno", w.root .. "/mise.toml", true), g[1], g[2], g[3] })
+	put("outdated_merged", newer("node", "fd", "bat"))
+	local o = render(S, "home, both kinds")
+	eq("a parent folder's tools are local", count(o, "local tools"), "2")
+	eq("the updates are the folder's", count(o, "update"), "1")
+	check("reviewing them leaves the global ones out", acts(o, "upgrade.review=@here") and not acts(o, "upgrade.review"))
+	check("the global line has both", has_text(o, "Global: 1 missing, 2 updates") and acts(o, "go=tools:global"))
+	check("and only local rows are listed", has_text(o, "node") and has_text(o, "deno") and not has_text(o, "gone"))
+	check("nor do the arrow keys stop on a global one", #Store.order(S) == 2)
+	put("outdated_merged", newer("fd"))
+	o = render(S, "home, global updates only")
+	eq("a global update is not the folder's", count(o, "updates"), "0")
+	put("current", { g[1], g[2], g[3] })
+	o = render(S, "home, nothing local")
+	eq("no local tools is said as such", count(o, "local tools"), "0")
+	check("and nothing is listed", has_text(o, "None. Everything comes from the global config.") and not has_text(o, "gone"))
+	put("global", { g[1] })
+	put("current", { g[1] })
+	put("outdated_merged", {})
+	check("nothing to say about the global ones, no line", not has_text(render(S, "home, global fine"), "Global:"))
+	for k, d in before do S.ds[k] = d end
+end
+for target, want in { ["local.missing"] = "local missing", ["global.updates"] = "global updates", missing = "merged missing", ["global"] = "global all" } do
+	Store.dispatch(S, "go", "tools:" .. target)
+	eq("go " .. target, S.scope .. " " .. S.view, want)
+end
+Store.dispatch(S, "go", "home")
+settled(S)
 check("tasks run in one click", acts(out, "task.run=build"))
 check("its tools are listed", has_text(out, "jq") and has_text(out, "Missing"))
 check("it can stay on a folder", acts(out, "folder.stay") and acts(out, "folder.follow"))

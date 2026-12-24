@@ -38,7 +38,7 @@ The numbers come from Tern's status line, so the bar needs its *Status* item (Te
 
 ## The panel
 
-**Home** is about the folder: what is missing, what has an update, its tasks and its tools. The search finds both.
+**Home** is about the folder: its tools, their updates and its tasks. Tools from a `mise.toml` in a parent folder count as the folder's. What the global config misses or can update is on a line of its own. The search finds both.
 
 **Tools**
 - **Merged** (what mise resolves here), **Local** and **Global**. What is missing comes first, then what this folder asks for, then the rest, folded.

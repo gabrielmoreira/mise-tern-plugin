@@ -1,7 +1,7 @@
 schema = 1
 id = "mise"
 name = "mise"
-version = "0.3.1"
+version = "0.3.2"
 description = "Read, review and change your mise tools: global, project and merged views, upgrades, tasks and a reviewed action for every change."
 icon = "package"
 host = "host.luau"

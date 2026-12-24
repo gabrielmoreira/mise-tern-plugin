@@ -436,24 +436,21 @@ local function home_body(S)
 	local wait = waiting(S, "current", "Reading tools…")
 	local rows = Store.rows(S, "merged")
 	if not rows then return { wait or ui.progress(nil, "Reading tools…") } end
-	local missing, here, global, updates, updates_here = 0, 0, 0, 0, 0
+	local here, global = { all = 0, missing = 0, update = 0 }, { all = 0, missing = 0, update = 0 }
 	for _, r in rows do
-		if r.state == "missing" then missing += 1 end
-		if r.here then here += 1 else global += 1 end
-		if r.state == "update" then
-			updates += 1
-			if r.here then updates_here += 1 end
-		end
+		local n = if r.here then here else global
+		n.all += 1
+		if n[r.state] then n[r.state] += 1 end
 	end
 	local od = Store.state(S, "outdated_merged")
 	local tasks = Store.data(S, "tasks")
 	local own = 0
 	for _, t in tasks or {} do if not t.global then own += 1 end end
 	local out = { with(ui.row({
-		if missing > 0 then fact(tostring(missing), "missing", "tools:missing", "warning") else fact(tostring(here), if here == 1 then "local tool" else "local tools", "tools:local", if here == 0 then "muted" else nil),
-		fact(if od.value then tostring(updates) elseif od.status == "error" then "?" else "…", if updates == 1 then "update" else "updates", "tools:updates", if updates > 0 then "accent" else "muted"),
+		fact(tostring(here.all), if here.all == 1 then "local tool" else "local tools", "tools:local", if here.all == 0 then "muted" else nil),
+		fact(if od.value then tostring(here.update) elseif od.status == "error" then "?" else "…", if here.update == 1 then "update" else "updates", "tools:local.updates", if here.update > 0 then "accent" else "muted"),
 		fact(if tasks then tostring(own) else "…", if own == 1 then "task" else "tasks", "tasks:local", if own == 0 then "muted" else nil),
-		fact(tostring(global), "global", "tools:global", if global == 0 then "muted" else nil),
+		fact(tostring(global.all), "global", "tools:global", if global.all == 0 then "muted" else nil),
 	}), { class = "facts", key = "facts" }) }
 
 	local quick = Store.quick_tasks(S, RUNS)
@@ -468,23 +465,32 @@ local function home_body(S)
 		table.insert(out, waiting(S, "tasks", "Reading tasks…") or hint("No tasks in this folder."))
 	end
 
-	table.insert(out, head2("Tools in this folder", button("Add", "add", { icon = "plus" })))
+	table.insert(out, head2("Tools in this folder", ui.row({
+		if here.missing > 0 then button(here.missing .. " missing", "go=tools:local.missing", { icon = "download" }) else nil,
+		button("Add", "add", { icon = "plus" }),
+	})))
 	local tools = Store.home_tools(S) or {}
 	if #tools > 0 then
 		local kids = {}
-		for _, r in tools do table.insert(kids, tool_row(S, r, r.state == "missing" and not r.here)) end
+		for _, r in tools do table.insert(kids, tool_row(S, r)) end
 		table.insert(out, list("here", kids))
 	else
-		table.insert(out, hint(if global > 0 then "None. Everything comes from the global config." else "None yet."))
+		table.insert(out, hint(if global.all > 0 then "None. Everything comes from the global config." else "None yet."))
 	end
 
-	if updates > 0 then
-		table.insert(out, head2(plural(updates, "update"), button("Review…", "upgrade.review")))
-		table.insert(out, hint(if updates_here == 0 then "All of them global, none in this folder." elseif updates_here == updates then "All of them in this folder."
-			else updates_here .. " in this folder, " .. (updates - updates_here) .. " global."))
+	if here.update > 0 then
+		table.insert(out, head2(plural(here.update, "update") .. " in this folder", button("Review…", "upgrade.review=@here")))
 	elseif od.status == "error" then
 		table.insert(out, head2("Updates", button("Try again", "load.outdated", { icon = "refresh" })))
 		table.insert(out, hint(ERROR_TITLE[od.error.code] or "The check for updates failed."))
+	end
+
+	if global.missing + global.update > 0 then
+		local words = {}
+		if global.missing > 0 then table.insert(words, global.missing .. " missing") end
+		if global.update > 0 then table.insert(words, plural(global.update, "update")) end
+		local only = if global.update == 0 then ".missing" elseif global.missing == 0 then ".updates" else ""
+		table.insert(out, head2("Global: " .. table.concat(words, ", "), button("Show", "go=tools:global" .. only)))
 	end
 
 	local last = S.history[1]
