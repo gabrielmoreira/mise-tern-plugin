@@ -19,7 +19,7 @@ local EVERY_MS = { ["1h"] = 3600 * 1000, ["6h"] = 6 * 3600 * 1000, ["24h"] = 24 
 local kv = tern.kv
 local windows = tern.runtime.os == "windows"
 
-local refresh_popup, pump -- set below
+local refresh_popup, pump, redraw -- set below
 
 local function expand(path: string?): string?
 	if not path or path == "" then return nil end
@@ -42,10 +42,8 @@ local function last_folder(): string?
 	return focus and focus.cwd
 end
 
-local looked = false -- whether mise was searched for at all
 local function ensure_exe(): boolean
 	if Cli.exe then return true end
-	looked = true
 	local found = Locate.find(kv.get("mise.executable"))
 	Cli.located, Cli.exe = found, found.path
 	return Cli.exe ~= nil
@@ -66,7 +64,7 @@ local function read(op: string, scope: string?, cwd: string?, field: string, par
 		reading[token] = nil
 		if result.ok then Store.snapshot(cwd, field, parse(result.value))
 		elseif field ~= "outdated" then Store.snapshot(cwd, "error", result.error.code) end
-		tern.chrome.refresh()
+		redraw()
 	end)
 end
 
@@ -115,7 +113,7 @@ local function schedule()
 		if cwd and last_folder() ~= cwd then kv.set("mise.focus", { cwd = cwd, at = os.time() }) end
 		cwd = cwd or last_folder()
 		if cwd then read_snapshots(cwd) end
-		tern.chrome.refresh()
+		redraw(cwd)
 		refresh_popup(cx)
 	end)
 end
@@ -206,7 +204,7 @@ end
 
 local function save_jobs(cx, jobs: { any })
 	kv.set("mise.jobs", jobs)
-	tern.chrome.refresh()
+	redraw()
 	refresh_popup(cx)
 	for _, pane in panels(cx) do tell(cx, pane, "follow") end
 end
@@ -515,18 +513,21 @@ end)
 
 local TONE = { warning = "warn" }
 
+-- Tern pauses a bar that takes 4 ms to draw, and the first kv read after a change can take longer than that. So
+-- redraw() works out what the focused folder's bar says, from an event or a timer, and drawing only looks it up here.
+local bars: { [string]: any } = {} -- folder -> { segments, trouble? }
+local folder: string? -- the last shell's folder
+local layout = Model.option("layout", kv.get)
+
 local function folder_of(pane): string?
-	return if is_shell(pane) then expand(pane.cwd) else last_folder()
+	return if is_shell(pane) then expand(pane.cwd) else folder
 end
 
--- What the bar says for a pane: Model.bar's result, or one segment that names what is wrong.
-local function bar_for(pane): any
-	-- Tern gives the bar 4 ms, too little to search the disk: schedule() does that and draws again.
+-- What the bar says of a folder: Model.bar's result, or one segment that names what is wrong.
+local function work_out(cwd: string?): any
 	if not Cli.exe then
-		if not looked then return { lists = {}, segments = { { id = "main", text = "mise", icon = "package" } } } end
 		return { trouble = "mise was not found. Click to choose it.", lists = {}, segments = { { id = "main", text = "mise not found", icon = "warn", tone = "warning" } } }
 	end
-	local cwd = folder_of(pane)
 	local snap = cwd and kv.get(Store.snapshot_key(cwd))
 	if snap and snap.error and not snap.merged then
 		return { trouble = "mise reported a problem here (" .. tostring(snap.error) .. ").", lists = {}, segments = { { id = "main", text = "mise", icon = "warn", tone = "warning" } } }
@@ -534,12 +535,25 @@ local function bar_for(pane): any
 	return Model.bar(snap, kv.get(Store.GLOBAL_SNAPSHOT), Store.jobs(), Model.bar_options(kv.get), windows)
 end
 
+redraw = function(cwd: string?)
+	folder = cwd or folder or last_folder()
+	layout = Model.option("layout", kv.get)
+	local bar = work_out(folder)
+	bars[folder or ""] = { segments = bar.segments, trouble = bar.trouble }
+	tern.chrome.refresh()
+end
+
+local NOT_YET = { segments = { { id = "main", text = "mise", icon = "package" } } }
+
+local function bar_for(pane): any
+	return bars[folder_of(pane) or ""] or NOT_YET
+end
+
 local function command_of(id: string): string
 	return "plugin." .. OWNER .. ".bar-" .. id
 end
 
 tern.chrome.status(function(pane)
-	local layout = Model.option("layout", kv.get)
 	if layout == "widgets" then return nil end
 	local segments = {}
 	if layout == "combined" then
@@ -752,6 +766,8 @@ tern.on("focus", function(ev, cx)
 	local pane = ev.pane or cx.session:focused()
 	local info = pane and cx.session:pane(pane)
 	if is_shell(info) and info.tab and not run_panes[pane] then last_shell[info.tab] = pane end
+	-- Another tab, another folder: what is known of it shows at once, and schedule() reads what is not.
+	if Cli.exe and is_shell(info) then redraw(expand(info.cwd)) end
 	schedule()
 end)
 for _, name in { "tab_created", "tab_closed", "pane_created", "pane_closed", "cwd", "session_ended" } do

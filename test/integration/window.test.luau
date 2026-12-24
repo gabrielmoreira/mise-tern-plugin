@@ -68,6 +68,16 @@ Shim.load(ROOT .. "/window.luau")
 eq("the first bar draws before mise was looked for", Shim.status_fn(win.panes[1])[1].text, "mise")
 local Store = Shim.load(ROOT .. "/store.luau")
 local kv = Shim.kv
+-- Nor what reads kv: the first read after a change parses the whole file, which alone took 7 ms with real data.
+local reads_while_drawing = 0
+local function draw(fn, pane)
+	local store = Shim.tern.kv
+	local get = store.get
+	store.get = function(k) reads_while_drawing += 1 return get(k) end
+	local out = fn(pane or win.panes[1])
+	store.get = get
+	return out
+end
 
 local function fire(name, ev) for _, fn in Shim.handlers[name] or {} do fn(ev or {}, Shim.cx) end end
 local function encode(text) return (string.gsub(text, "[^%w]", function(c) return string.format("%%%02X", string.byte(c)) end)) end
@@ -84,8 +94,12 @@ end
 local function task(name) return run("run", name, { "run", name }, { task = name }) end
 local function bar(pane)
 	local parts = {}
-	for _, s in Shim.status_fn(pane or win.panes[1]) or {} do table.insert(parts, s.text) end
+	for _, s in draw(Shim.status_fn, pane) or {} do table.insert(parts, s.text) end
 	return table.concat(parts, " | ")
+end
+local function shows(name, want)
+	Shim.wait_for(function() return bar() == want end, 5)
+	eq(name, bar(), want)
 end
 local function job(title)
 	for _, j in kv["mise.jobs"] or {} do if j.title == title then return j end end
@@ -130,7 +144,7 @@ eq("nothing read yet", bar(), "mise")
 fire("focus", { pane = 1 })
 check("the lists arrive", Shim.wait_for(function() return bar() == "1 local | 1 missing | 2 tasks" end, 60), bar())
 eq("the folder is recorded for the panel", kv["mise.focus"] and kv["mise.focus"].cwd, proj)
-local seg = Shim.status_fn(win.panes[1])[2]
+local seg = draw(Shim.status_fn)[2]
 eq("each segment has its own click", seg.command, "plugin.mise.bar-missing")
 eq("and the tone the bar knows", seg.tone, "warn")
 win.panes[1].cwd = empty
@@ -150,7 +164,8 @@ Shim.settle(20)
 Lib.section("every option")
 local function with(options, want)
 	for k, v in options do kv[k] = v end
-	eq(want, bar(), want)
+	link("bar")
+	shows(want, want)
 	for k in options do kv[k] = nil end
 end
 with({ ["mise.widgetMode"] = "global" }, "1 global | 1 missing | 2 tasks")
@@ -159,10 +174,14 @@ with({ ["mise.widgetMode"] = "merged", ["mise.barMissing"] = "off" }, "2 tools |
 with({ ["mise.barTasks"] = "off" }, "1 local | 1 missing")
 with({ ["mise.barLayout"] = "combined" }, "1 local · 1 missing · 2 tasks")
 kv["mise.barLayout"] = "widgets"
-eq("widgets: no segments", Shim.status_fn(win.panes[1]), nil)
-eq("the widget speaks instead", Shim.widgets.missing.render(win.panes[1]).text, "1 missing")
-eq("a widget with nothing to say hides", Shim.widgets.jobs.render(win.panes[1]), nil)
+link("bar")
+check("widgets: no segments", Shim.wait_for(function() return draw(Shim.status_fn) == nil end, 5))
+eq("the widget speaks instead", draw(Shim.widgets.missing.render).text, "1 missing")
+eq("a widget with nothing to say hides", draw(Shim.widgets.jobs.render), nil)
 kv["mise.barLayout"] = nil
+link("bar")
+shows("and the segments come back", "1 local | 1 missing | 2 tasks")
+eq("drawing never reads kv", reads_while_drawing, 0)
 
 Lib.section("cards over the bar")
 -- Each card has an id of its own; at most one is up.
@@ -198,7 +217,7 @@ eq("waiting for the prompt", states(), "build:starting")
 eq("nothing typed yet", #effects("run"), 0)
 check("the prompt shows and it runs", ready("build"))
 check("typed as a person would, with Return", string.match(effects("run")[1][3], "run build\r$") ~= nil and string.find(effects("run")[1][3], "mise", 1, true) ~= nil, effects("run")[1][3])
-eq("the bar names it", bar(), "1 local | build | 1 missing | 2 tasks")
+shows("the bar names it", "1 local | build | 1 missing | 2 tasks")
 eq("remembered as recent", Store.recent_of(proj)[1], "build")
 eq("and as running", kv["mise.taskRuns"][Store.project_key(proj)].build.state, "running")
 
@@ -221,7 +240,7 @@ local shares = {}
 for i = math.max(1, #ratios - 1), #ratios do table.insert(shares, string.format("%.2f", ratios[i][3])) end
 eq("with equal shares, and more room for the shell above", table.concat(shares, " "), "0.33 0.50")
 check("the upgrades run at the same time", ready("Upgrade node") and ready("Upgrade jq") and ready("lint"))
-eq("counted in the bar", bar(), "1 local | 4 running | 1 missing | 2 tasks")
+shows("counted in the bar", "1 local | 4 running | 1 missing | 2 tasks")
 
 Lib.section("what mise would mix up waits its turn")
 Shim.effects = {}
