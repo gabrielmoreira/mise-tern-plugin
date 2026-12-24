@@ -126,7 +126,7 @@ function Plan.unuse(cwd: string, tool: string, request: string, path: string, ca
 	table.insert(argv, spec)
 	return {
 		id = "unuse", verb = "Remove", cwd = cwd, argv = argv,
-		title = "Remove " .. spec .. " from configuration",
+		title = "Remove " .. (string.match(tool, "([^:/]+)$") or tool),
 		effects = { "Edits " .. path .. ".", "Keeps the installed files.", "Another config may now win; the list refreshes afterwards." },
 		where = { { "Config file", path }, { "Request", spec } },
 		target = path,

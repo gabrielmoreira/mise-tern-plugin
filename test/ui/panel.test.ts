@@ -53,6 +53,15 @@ run = "${wait8}"
 
 [tasks.wait-two]
 run = "${wait8}"
+
+[tasks."lint:css"]
+run = "echo css"
+
+[tasks."lint:js"]
+run = "echo js"
+
+[tasks."deploy:web"]
+run = "echo web"
 `);
   w.trust(join(proj, "mise.toml"));
   s = await TernSession.start(resolve("."), { ...w.env }, { cwd: proj, settings: { widgets: [{ id: "status" }, { id: "spacer" }, { id: "clock" }] } });
@@ -67,13 +76,13 @@ afterAll(async () => {
 
 describe("the bar", () => {
   test("says what the folder in focus has, one segment each", async () => {
-    await until(() => segments().includes("1 missing") && segments().includes("3 tasks"), 30000, "segments");
+    await until(() => segments().includes("1 missing") && segments().includes("6 tasks"), 30000, "segments");
     expect(segments()[0]).toBe("1 local");
   }, 40000);
 
   test("a segment opens its card, whole: head, rows and foot", async () => {
     await clickSegment(/missing/);
-    await until(() => /1 missing.*Install all.*jq.*1\.7\.1.*Show in mise/s.test(textOf("[data-role='mise.popup']")), 8000, "card of missing tools");
+    await until(() => /1 missing.*Install all.*jq.*1\.7\.1.*Open mise/s.test(textOf("[data-role='mise.popup']")), 8000, "card of missing tools");
     await s.shot("card-missing");
     await clickSegment(/tasks/);
     await until(() => /Run a task.*build.*Build the app.*wait-one/s.test(textOf("[data-role='mise.popup']")), 8000, "card of tasks");
@@ -205,6 +214,43 @@ describe("tasks", () => {
   }, 60000);
 });
 
+describe("groups of tasks", () => {
+  const groups = () => nodes(".menu-items .btn .lbl").map((n) => n.text);
+  const press = (role: string) => { const r = s.ctl(`click [data-role='${role}']`); if (!r.ok) throw new Error(`click ${role}: ${JSON.stringify(r)}`); };
+  const openGroups = async () => { const r = s.ctl("click .chips .menu-root > .btn"); if (!r.ok) throw new Error(JSON.stringify(r)); await sleep(400); };
+
+  test("none, then two ticks, with the menu open all the time", async () => {
+    await openGroups();
+    expect(groups()).toEqual(["No prefix", "deploy", "lint"]);
+    await s.shot("groups-menu");
+    press("mise.menu:hide");
+    await until(() => /No group is ticked/.test(body()), 8000, "none");
+    click("task.toggle=lint:");
+    click("task.toggle=deploy:");
+    await until(() => /lint:css/.test(body()) && /deploy:web/.test(body()) && !/wait-one/.test(body()), 8000, "two groups");
+    expect(groups().length).toBe(3);
+    press("mise.menu:show");
+    await until(() => /wait-one/.test(body()), 8000, "all again");
+  }, 40000);
+
+  test("typing finds groups, Enter shows only those, Escape closes", async () => {
+    await typeText("lin");
+    expect(groups()).toEqual(["lint"]);
+    await key("enter");
+    await until(() => /lint:css/.test(body()) && !/deploy:web|wait-one/.test(body()), 8000, "only lint");
+    expect(groups()).toEqual([]);
+    await s.shot("groups-only-lint");
+    await openGroups();
+    await typeText("zzz");
+    expect(textOf(".menu-items")).toContain("No match");
+    await key("escape");
+    expect(nodes(".menu-items").length).toBe(0);
+    expect(body()).toMatch(/lint:css/);
+    click("task.filter=all");
+    await until(() => /wait-one/.test(body()), 8000, "all");
+  }, 40000);
+});
+
 describe("settings", () => {
   test("change the bar at once", async () => {
     await until(() => dialog() === "", 8000, "no dialog");
@@ -216,6 +262,22 @@ describe("settings", () => {
     await until(() => segments().length >= 2, 10000, "separate again");
   }, 60000);
 });
+
+test("Remove runs in a terminal and leaves the panel free", async () => {
+  await openTab("tools");
+  if (!nodes("[data-role^='mise.btn:remove.open']").length) { await key("down"); await key("enter"); }
+  await until(() => nodes("[data-role^='mise.btn:remove.open']").length === 1, 10000, "details of jq");
+  s.ctl("click [data-role^='mise.btn:remove.open']");
+  await until(() => /Remove it from the config/.test(dialog()), 8000, "remove dialog");
+  click("remove.config");
+  await until(() => /unuse/.test(dialog()), 8000, "the command");
+  await s.shot("dialog-remove");
+  click("plan.run");
+  await until(() => dialog() === "", 5000, "no dialog while it runs");
+  await openTab("tasks");
+  expect(body()).toMatch(/wait-one/);
+  await until(() => !/jq/.test(toml()), 60000, "jq out of the config");
+}, 100000);
 
 test("no handler of the plugin failed", () => {
   expect(s.logs().split("\n").filter((l) => /handler failed|unknown icon|bundle.*error/i.test(l))).toEqual([]);

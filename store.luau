@@ -19,9 +19,10 @@ local TAIL_MAX = 4 * 1024
 local OUTPUT_LINES = 200
 local PANEL_JOB_STALE_S = 15 * 60
 
--- Changes that download, build or delete run in a real terminal; the rest are instant file edits.
-local TERMINAL_OPS = { run = true, install = true, use = true, upgrade = true, uninstall = true, prune = true }
--- Instant changes: their dialog closes by itself when they worked.
+-- Changes that download, build, delete or can take a while run in a real terminal; the rest are quick file edits. Taking a
+-- tool out of a config looks like one, but mise was seen to need 9 s and more for it.
+local TERMINAL_OPS = { run = true, install = true, use = true, unuse = true, upgrade = true, uninstall = true, prune = true }
+-- Changes with nothing to read afterwards: their dialog closes by itself when they worked.
 local INSTANT_OPS = { trust = true, setting = true, unuse = true, task_create = true, task_edit = true, task_delete = true, task_add = true }
 Store.TERMINAL_OPS = TERMINAL_OPS
 
@@ -56,7 +57,7 @@ function Store.new(opts: { redraw: (any) -> (), effect: (any, string, any) -> ()
 		view = "all", -- of the Tools screen: all | updates | missing
 		shut = { ready = true, unused = true }, -- groups whose rows are hidden
 		task = nil, -- the task below the table: a name, false when closed, nil for the most recent one
-		task_filter = "all", -- all | local | global | a prefix
+		task_filter = "all", -- all | local | global | the groups ticked, { [id] = true }
 		activity = "all", -- all | failed
 		settings_tab = "bar", -- bar | run | mise
 		filters = { home = "", tools = "", tasks = "" },
@@ -506,40 +507,67 @@ function Store.task(S, name: string): any
 	return nil
 end
 
-local function in_filter(t, filter: string): boolean
-	if filter == "all" then return true end
-	if filter == "global" or filter == "local" then return (filter == "global") == t.global end
-	return not t.global and string.sub(t.name, 1, #filter + 1) == filter .. ":"
+-- Where a task belongs: "global", its prefix with the colon ("lint:"), or "local" for the folder's tasks without one.
+local function group_of(t): string
+	return if t.global then "global" else string.match(t.name, "^[^:]+:") or "local"
 end
 
-local CHIP_MIN, CHIPS_MAX = 3, 4
+function Store.in_group(S, id: string): boolean
+	local filter = S.task_filter
+	if type(filter) == "table" then return filter[id] == true end
+	return filter == "all" or (filter == "global") == (id == "global")
+end
 
--- The filters above the table: { { id, title, n } }. A prefix gets one when at least three tasks of the folder share it.
-function Store.task_chips(S): { any }
-	local tasks = Store.data(S, "tasks") or {}
-	local count, order = { ["local"] = 0, global = 0 }, {}
-	for _, t in tasks do
-		local side = if t.global then "global" else "local"
-		count[side] += 1
-		local prefix = not t.global and string.match(t.name, "^([^:]+):")
-		if prefix then
-			local id = prefix .. ":"
-			if not count[id] then table.insert(order, prefix) end
-			count[id] = (count[id] or 0) + 1
+-- The groups that have tasks, by name: { { id, title, n, on } }. Tasks without a prefix come first, global ones last.
+function Store.task_groups(S): { any }
+	local by, out = {}, {}
+	for _, t in Store.data(S, "tasks") or {} do
+		local id = group_of(t)
+		if not by[id] then
+			by[id] = { id = id, title = if id == "global" then "Global" elseif id == "local" then "No prefix" else string.sub(id, 1, -2), n = 0, on = Store.in_group(S, id) }
+			table.insert(out, by[id])
+		end
+		by[id].n += 1
+	end
+	local function rank(g) return if g.id == "local" then 0 elseif g.id == "global" then 2 else 1 end
+	table.sort(out, function(a, b)
+		local x, y = rank(a), rank(b)
+		return if x ~= y then x < y else a.title < b.title
+	end)
+	return out
+end
+
+local function listed(ids: string, id: string): boolean
+	return table.find(string.split(ids, "\n"), id) ~= nil
+end
+
+-- Ticks each group `keep(id, on)` says. What a filter of its own covers becomes that filter, so tasks added later follow it.
+local function set_groups(S, keep: (string, boolean) -> boolean)
+	local on, off_local, off_global, any_local = {}, false, false, false
+	for _, g in Store.task_groups(S) do
+		local ticked = keep(g.id, g.on)
+		if ticked then on[g.id] = true end
+		if g.id == "global" then off_global = not ticked
+		else
+			any_local = any_local or ticked
+			off_local = off_local or not ticked
 		end
 	end
-	table.sort(order, function(a, b)
-		local x, y = count[a .. ":"], count[b .. ":"]
-		return if x ~= y then x > y else a < b
-	end)
-	local out = { { id = "all", title = "All", n = #tasks } }
-	if count["local"] > 0 then table.insert(out, { id = "local", title = "This folder", n = count["local"] }) end
-	for i, prefix in order do
-		if i > CHIPS_MAX or count[prefix .. ":"] < CHIP_MIN then break end
-		table.insert(out, { id = prefix, title = prefix, n = count[prefix .. ":"] })
+	S.task_filter = if next(on) and not off_local and not off_global then "all"
+		elseif any_local and not off_local then "local"
+		elseif on.global and not any_local then "global"
+		else on
+	S.task, S.cursor = nil, nil
+end
+
+-- The filters above the table: { { id, title, n } }. The groups menu beside them narrows further.
+function Store.task_chips(S): { any }
+	local n, global = 0, 0
+	for _, t in Store.data(S, "tasks") or {} do
+		n += 1
+		if t.global then global += 1 end
 	end
-	if count.global > 0 then table.insert(out, { id = "global", title = "Global", n = count.global }) end
-	return out
+	return { { id = "all", title = "All", n = n }, { id = "local", title = "Local", n = n - global }, { id = "global", title = "Global", n = global } }
 end
 
 -- The tasks of the table: this folder's before the global ones, the ones run lately first.
@@ -548,7 +576,7 @@ function Store.task_list(S): { any }
 	local rank, out = {}, {}
 	for i, name in Store.recent_of(S.cwd) do rank[name] = i end
 	for _, t in Store.data(S, "tasks") or {} do
-		if in_filter(t, S.task_filter) and Model.matches(t, q) then table.insert(out, t) end
+		if Store.in_group(S, group_of(t)) and Model.matches(t, q) then table.insert(out, t) end
 	end
 	table.sort(out, function(a, b)
 		if a.global ~= b.global then return b.global end
@@ -617,8 +645,8 @@ local function open_plan(S, plan: any)
 	redraw(S)
 end
 
+-- A change that runs goes on without its dialog: S.running keeps it.
 local function close_dialog(S)
-	if S.dialog and S.dialog.phase == "running" then return end
 	S.dialog = nil
 	redraw(S)
 end
@@ -639,9 +667,12 @@ local function finish_run(S, dialog: any, status: number, took_ms: number, stder
 		status = if ok then "ok" elseif dialog.cancelled then "stopped" else "failed",
 		exit = status, took_ms = took_ms, output_tail = Redaction.text(tail),
 	})
-	if ok and INSTANT_OPS[plan.id] then
+	if S.dialog ~= dialog then
+		-- Hidden while it ran: a dialog now would interrupt something else.
+		effect(S, "toast", { level = if ok then "success" else "error", text = plan.title .. (if ok then ": done" else " failed. Activity has the details.") })
+	elseif ok and INSTANT_OPS[plan.id] then
 		-- Nothing left to read: say it in a toast and go back to the screen.
-		if S.dialog == dialog then S.dialog = nil end
+		S.dialog = nil
 		effect(S, "toast", { level = "success", text = if plan.file_edit then dialog.output[#dialog.output] else plan.title .. ": done" })
 	end
 	-- Whatever happened, the inventory may differ now: read it again rather than infer it.
@@ -655,6 +686,7 @@ local function claim(S, dialog: any): boolean
 	local plan = dialog.plan
 	local kind = Model.job_kind(plan.id, plan.bump)
 	local other = Model.conflict(kind, Store.jobs())
+	if not other and S.running then other = S.running.plan end
 	if other then
 		dialog.warning = other.title .. " is still running, and mise would mix the two up. Try again when it is done."
 		redraw(S)
@@ -663,17 +695,24 @@ local function claim(S, dialog: any): boolean
 	dialog.warning = nil
 	dialog.phase, dialog.output = "running", {}
 	S.running = dialog
-	tern.kv.set("mise.panelJob", { id = Store.new_id(), kind = kind, op = plan.id, title = plan.title, state = "running", at = now_s(), panel = true })
+	tern.kv.set("mise.panelJob", { id = Store.new_id(), kind = kind, op = plan.id, title = plan.title, state = "running", at = now_s(), panel = true,
+		cwd = plan.cwd, place = Store.place_of(S, plan.cwd, plan.target) })
 	redraw(S)
 	return true
 end
 
 -- Hands a command to the window half, which runs it in a terminal once nothing it clashes with is running.
-local function run_in_terminal(S, job: { op: string, title: string, args: { string }, cwd: string?, bump: boolean?, task: string? })
+local function run_in_terminal(S, job: { op: string, title: string, args: { string }, cwd: string?, bump: boolean?, task: string?, place: string? })
 	effect(S, "run", {
 		op = job.op, title = job.title, args = tern.json.encode(job.args), cwd = job.cwd or Cli.neutral_cwd(),
-		bump = if job.bump then "1" else nil, task = job.task,
+		bump = if job.bump then "1" else nil, task = job.task, place = job.place or Store.place_of(S, job.cwd),
 	})
+end
+
+-- Where a command applies, in a word: the folder's name, or "Global".
+function Store.place_of(S, cwd: string?, target: string?): string
+	if not cwd or cwd == Cli.neutral_cwd() or target == "global" or (target and Store.global_paths(S)[Model.path_key(target, S.windows)]) then return "Global" end
+	return Model.basename((string.gsub(cwd, "[/\\]+$", "")))
 end
 
 local function run_plan(S)
@@ -687,7 +726,7 @@ local function run_plan(S)
 	end
 	if TERMINAL_OPS[plan.id] and Model.option("runin", tern.kv.get) == "terminal" then
 		S.dialog = nil
-		run_in_terminal(S, { op = plan.id, title = plan.title, args = plan.argv, cwd = plan.cwd, bump = plan.bump })
+		run_in_terminal(S, { op = plan.id, title = plan.title, args = plan.argv, cwd = plan.cwd, bump = plan.bump, place = Store.place_of(S, plan.cwd, plan.target) })
 		redraw(S)
 		return
 	end
@@ -774,8 +813,8 @@ function Store.run_file_edit(S, dialog: any)
 end
 
 local function cancel_run(S)
-	local dialog = S.dialog
-	if dialog.handle then
+	local dialog = S.running
+	if dialog and dialog.handle then
 		dialog.cancelled = true
 		dialog.handle.kill()
 	end
@@ -928,7 +967,7 @@ local function go(S, target: string)
 			if word == "local" or word == "global" then S.scope = word elseif word == "missing" or word == "updates" then S.view = word end
 		end
 	elseif tab == "tasks" then
-		S.task_filter = if how == "" then "all" else how
+		S.task_filter = if how == "local" or how == "global" then how else "all"
 	end
 	show(S, tab)
 end
@@ -1014,6 +1053,7 @@ local ACTIONS = {
 	end,
 
 	-- Jobs
+	["dialog.show"] = function(S) S.dialog = S.running or S.dialog end,
 	["job.show"] = function(S, value) effect(S, "job.show", { id = value }) end,
 	["job.stop"] = function(S, value) effect(S, "job.stop", { id = value }) end,
 	["job.dismiss"] = function(S, value) effect(S, "job.dismiss", { id = value }) end,
@@ -1054,6 +1094,11 @@ local ACTIONS = {
 
 	-- Tasks
 	["task.filter"] = function(S, value) S.task_filter, S.task, S.cursor = value, nil, nil end,
+	-- The groups menu. Several groups come as one text, a line each.
+	["task.toggle"] = function(S, value) set_groups(S, function(id, on) if id == value then return not on end return on end) end,
+	["task.show"] = function(S, value) set_groups(S, function(id, on) return on or listed(value, id) end) end,
+	["task.hide"] = function(S, value) set_groups(S, function(id, on) return on and not listed(value, id) end) end,
+	["task.only"] = function(S, value) set_groups(S, function(id) return listed(value, id) end) end,
 	["task.select"] = function(S, value) S.task, S.cursor = value, "task:" .. value end,
 	["task.close"] = function(S) S.task, S.cursor = false, nil end,
 	["task.open"] = function(S, value)
@@ -1095,7 +1140,10 @@ local ACTIONS = {
 function Store.dispatch(S, act: string, value: string?)
 	local dialog = S.dialog
 	if act == "dialog.close" then
-		if dialog and dialog.phase == "running" then cancel_run(S) else close_dialog(S) end
+		close_dialog(S)
+		return
+	elseif act == "dialog.stop" then
+		cancel_run(S)
 		return
 	end
 	local own = dialog and DIALOG[dialog.kind] and DIALOG[dialog.kind][act]

@@ -217,7 +217,23 @@ eq("waiting for the prompt", states(), "build:starting")
 eq("nothing typed yet", #effects("run"), 0)
 check("the prompt shows and it runs", ready("build"))
 check("typed as a person would, with Return", string.match(effects("run")[1][3], "run build\r$") ~= nil and string.find(effects("run")[1][3], "mise", 1, true) ~= nil, effects("run")[1][3])
-shows("the bar names it", "1 local | build | 1 missing | 2 tasks")
+-- The time goes on by itself, though nothing about the job changes.
+check("the bar names it and counts the time", Shim.wait_for(function() return string.match(bar(), "^1 local | build · [2-9]s | 1 missing | 2 tasks$") ~= nil end, 8), bar())
+Shim.commands["bar-main"].run(Shim.cx)
+eq("the job knows its folder", job("build").place, "app")
+act("kind=jobs")
+local function texts(node, out)
+	out = out or {}
+	for _, s in (node.p and node.p.spans) or {} do table.insert(out, s.t) end
+	if node.p and type(node.p.text) == "string" then table.insert(out, node.p.text) end
+	for _, c in node.c or {} do texts(c, out) end
+	return out
+end
+local function card_time() return string.match(table.concat(texts(card().model.main), "|"), "app · (%d+)s") end
+local first = card_time()
+check("so does its card, with the folder", first ~= nil, table.concat(texts(card().model.main), "|"))
+check("and it goes on there too", Shim.wait_for(function() return tonumber(card_time()) > tonumber(first) end, 8), card_time())
+act("close")
 eq("remembered as recent", Store.recent_of(proj)[1], "build")
 eq("and as running", kv["mise.taskRuns"][Store.project_key(proj)].build.state, "running")
 
@@ -240,6 +256,15 @@ local shares = {}
 for i = math.max(1, #ratios - 1), #ratios do table.insert(shares, string.format("%.2f", ratios[i][3])) end
 eq("with equal shares, and more room for the shell above", table.concat(shares, " "), "0.33 0.50")
 check("the upgrades run at the same time", ready("Upgrade node") and ready("Upgrade jq") and ready("lint"))
+for _, kind in { "main", "missing", "updates", "tasks", "jobs" } do
+	Shim.commands["bar-main"].run(Shim.cx)
+	act("kind=" .. kind)
+	local parts = card().model.main.c
+	local foot = parts[#parts].c
+	eq(kind .. ": Open mise is the last thing in the foot", foot[#foot].p.text, "Open mise")
+	check(kind .. ": and the folder the first", string.find(table.concat(texts(foot[1])), "app", 1, true) ~= nil, table.concat(texts(foot[1])))
+	act("close")
+end
 shows("counted in the bar", "1 local | 4 running | 1 missing | 2 tasks")
 
 Lib.section("what mise would mix up waits its turn")

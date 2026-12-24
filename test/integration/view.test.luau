@@ -228,8 +228,21 @@ Store.dispatch(S, "tab", "tasks")
 settled(S)
 out = render(S, "tasks")
 check("lists them", has_text(out, "build") and has_text(out, "multi"))
-check("a prefix three tasks share is a filter", acts(out, "task.filter=check") and acts(out, "task.filter=local"))
+check("each prefix can be ticked, and so can the tasks without one", acts(out, "task.toggle=check:") and acts(out, "task.toggle=local") and acts(out, "task.filter=local"))
 check("new task", acts(out, "task.new"))
+check("Global stays when there is none", acts(out, "task.filter=global") and has_text(out, "Global"))
+Store.dispatch(S, "task.filter", "global")
+check("and says so", has_text(render(S, "no global tasks"), "No global tasks"))
+do
+	local before = S.ds.tasks
+	S.ds.tasks = table.clone(before)
+	S.ds.tasks.value = {}
+	Store.dispatch(S, "task.filter", "local")
+	local o = render(S, "no local tasks")
+	check("Local stays too, names the folder and offers a new one", acts(o, "task.filter=local") and has_text(o, "Local") and has_text(o, "No tasks in app") and acts(o, "task.new"))
+	S.ds.tasks = before
+	Store.dispatch(S, "task.filter", "all")
+end
 check("the first one is open below, ready to run", out.inputs.f_args == true and acts(out, "task.submit"))
 Store.dispatch(S, "task.select", "build")
 out = render(S, "task selected")
@@ -239,8 +252,23 @@ Store.dispatch(S, "task.select", "multi")
 check("multi-line source shown", has_text(render(S, "multi selected"), '"a",'))
 Store.dispatch(S, "task.close")
 check("it can be closed", not render(S, "inspector closed").inputs.f_args)
-Store.dispatch(S, "task.filter", "check")
-check("the filter holds", not has_text(render(S, "tasks filtered"), "multi"))
+Store.dispatch(S, "task.only", "check:")
+check("only the ticked groups", not has_text(render(S, "tasks filtered"), "multi") and #Store.task_list(S) > 0)
+Store.dispatch(S, "task.toggle", "local")
+check("one more", has_text(render(S, "two groups"), "multi"))
+do
+	local every = {}
+	for _, g in Store.task_groups(S) do table.insert(every, g.id) end
+	Store.dispatch(S, "task.hide", table.concat(every, "\n"))
+	out = render(S, "no group")
+	check("none ticked says so and offers all", #Store.task_list(S) == 0 and has_text(out, "No group is ticked") and acts(out, "task.filter=all"))
+	Store.dispatch(S, "task.show", table.concat(every, "\n"))
+	check("all ticked is All again", S.task_filter == "all")
+	Store.dispatch(S, "task.toggle", "check:")
+	check("unticking from All leaves the others", #Store.task_list(S) > 0 and not Store.in_group(S, "check:") and Store.in_group(S, "local"))
+	Store.dispatch(S, "task.filter", "local")
+	check("Local ticks every group of the folder", Store.in_group(S, "check:") and Store.in_group(S, "local"))
+end
 Store.dispatch(S, "task.filter", "all")
 Shim.kv["mise.taskRuns"] = { [Store.project_key(proj)] = { build = { state = "failed", at = os.time() - 7200, status = 1, took_ms = 1500 }, multi = { state = "running", at = os.time() } } }
 Store.dispatch(S, "task.select", "build")
@@ -265,7 +293,7 @@ Store.dispatch(S, "dialog.close")
 
 Lib.section("what runs now, on every screen")
 Shim.kv["mise.jobs"] = {
-	{ id = "a", kind = "fetch", op = "upgrade", title = "Upgrade node", command = "mise upgrade node", state = "running", pane = 5, at = os.time() },
+	{ id = "a", kind = "fetch", op = "upgrade", title = "Upgrade node", command = "mise upgrade node", state = "running", pane = 5, at = os.time(), place = "api" },
 	{ id = "b", kind = "delete", op = "prune", title = "Prune unused versions", command = "mise prune", state = "waiting", at = os.time() },
 	{ id = "c", kind = "run", op = "run", title = "build", command = "mise run build", state = "failed", status = 3, pane = 6, at = os.time() },
 }
@@ -274,7 +302,15 @@ for _, tab in { "home", "tools", "tasks", "activity" } do
 	out = render(S, tab .. " with jobs")
 	check(tab .. ": running, waiting and failed", acts(out, "job.show=a") and acts(out, "job.stop=a") and acts(out, "job.dismiss=b") and acts(out, "job.dismiss=c") and has_text(out, "waits for Upgrade node") and has_text(out, "build failed (exit 3)"))
 end
+check("and where", has_text(out, "api"))
 Shim.kv["mise.jobs"] = nil
+Shim.kv["mise.panelJob"] = { id = "p", kind = "write", op = "setting", title = "Set x", state = "running", at = os.time(), panel = true }
+S.running = { kind = "plan", phase = "running", plan = { title = "Set x" }, output = {}, handle = {} }
+check("a hidden change can be opened again", acts(render(S, "hidden change"), "dialog.show"))
+S.dialog = S.running
+out = render(S, "running change")
+check("while it runs: hide it or stop it", acts(out.dialog, "dialog.close") and acts(out.dialog, "dialog.stop") and has_text(out.dialog, "Hide"), table.concat(out.dialog.acts, " "))
+S.dialog, S.running, Shim.kv["mise.panelJob"] = nil, nil, nil
 
 Lib.section("the drift banner can be hidden until what it reports changes")
 S.drift = { { name = "MISE_INSTALLS_DIR", saved = "<saved>", live = nil } }

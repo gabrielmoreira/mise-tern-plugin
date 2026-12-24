@@ -252,8 +252,9 @@ local function hero(S)
 	}), { key = "hero" })
 end
 
--- One line per change or task that is running, waits or failed. `popup`: the same rows in the status bar's card.
-function View.job_row(job, jobs)
+-- One line per change or task that is running, waits or failed, here and in the status bar's card. `now` adds for how long
+-- it has been running; `own`: this panel runs it and its dialog can be opened again.
+function View.job_row(job, jobs, now: number?, own: boolean?)
 	local lead, title = ui.progress(nil, {}), job.title
 	local acts = {}
 	if job.state == "failed" then
@@ -262,21 +263,25 @@ function View.job_row(job, jobs)
 		local other = Model.conflict(job.kind, jobs)
 		lead, title = ui.node("icon", { name = "clock", small = true }), job.title .. (if other and other.id ~= job.id then " waits for " .. other.title else " waits")
 	end
+	if own then table.insert(acts, button("Show", "dialog.show", { title = "What it says" })) end
 	if job.pane then table.insert(acts, button("Show", "job.show=" .. job.id, { title = "Go to its terminal" })) end
 	if job.state == "running" and not job.panel then
 		table.insert(acts, button("", "job.stop=" .. job.id, { icon = "stop", title = "Stop (Ctrl+C)", disabled = if job.stopping then "Stopping" else nil }))
 	elseif job.state == "failed" or job.state == "waiting" then
 		table.insert(acts, button("", "job.dismiss=" .. job.id, { icon = "x", title = if job.state == "waiting" then "Cancel" else "Dismiss" }))
 	end
-	local kids = { lead, with(text(title, "job-title cut"), { title = job.command }) }
-	return with(row("job " .. job.state, table.move(acts, 1, #acts, 3, kids)), { key = "job:" .. job.id, role = role("job") })
+	local side = {}
+	if job.place then table.insert(side, job.place) end
+	table.insert(side, Model.job_time(job, now))
+	local kids = { lead, with(text(title, "job-title cut"), { title = job.command }), with(text(table.concat(side, " · "), "job-side", "muted"), { title = job.cwd }) }
+	return with(row("job " .. job.state, table.move(acts, 1, #acts, 4, kids)), { key = "job:" .. job.id, role = role("job") })
 end
 
 local function jobs_block(S)
 	local jobs = Store.jobs()
 	if #jobs == 0 then return nil end
 	local kids = {}
-	for _, job in jobs do table.insert(kids, View.job_row(job, jobs)) end
+	for _, job in jobs do table.insert(kids, View.job_row(job, jobs, nil, job.panel and S.running ~= nil and S.dialog == nil)) end
 	return with(col("jobs", kids), { key = "jobs", role = role("jobs") })
 end
 
@@ -572,7 +577,11 @@ local function task_table(S)
 	end
 	if #out > 0 then return out end
 	if S.filters.tasks ~= "" then return { empty("search", "No task matches", "Clear the search to see all of them.") } end
-	return { empty("play", "No tasks here", "Tasks in this folder's mise.toml show up here.", button("New task", "task.new", { icon = "plus", variant = "primary" })) }
+	if S.task_filter == "global" then return { empty("play", "No global tasks", "Tasks of the global config show up here.") } end
+	if type(S.task_filter) == "table" then
+		return { empty("filter", if next(S.task_filter) then "No tasks in these groups" else "No group is ticked", "Tick one in Groups, or see every task.", button("Show all", "task.filter=all", { variant = "primary" })) }
+	end
+	return { empty("play", "No tasks in " .. folder_name(S), "Tasks in this folder's mise.toml show up here.", button("New task", "task.new", { icon = "plus", variant = "primary" })) }
 end
 
 -- TOML with its keys and strings coloured. Good enough for the lines of one table; a line it cannot read stays plain.
@@ -648,6 +657,19 @@ local function chips(S)
 	local kids = {}
 	for _, c in Store.task_chips(S) do
 		table.insert(kids, button(c.title, "task.filter=" .. c.id, { look = "chip", on = S.task_filter == c.id, count = c.n }))
+	end
+	local groups = Store.task_groups(S)
+	if #groups > 1 then
+		local ticked, items = {}, {}
+		for _, g in groups do
+			if g.on then table.insert(ticked, g.title) end
+			table.insert(items, button(g.title, "task.toggle=" .. g.id, { key = "group:" .. g.id, id = g.id, check = g.on, count = g.n, keep = true }))
+		end
+		local some = type(S.task_filter) == "table"
+		table.insert(kids, ui.node("menu", {
+			key = "groups", icon = "filter", look = "chip", on = some, title = "Choose groups of tasks", search = "Filter groups", pick = "task",
+			text = if not some then "Groups" elseif #ticked == 0 then "None" elseif #ticked <= 2 then table.concat(ticked, ", ") else #ticked .. " of " .. #groups .. " groups",
+		}, items))
 	end
 	return with(row("chips", kids), { key = "chips" })
 end
@@ -896,7 +918,8 @@ local function plan_dialog(d)
 			if #d.output == 0 and d.stderr_tail ~= "" then table.insert(kids, ui.code(d.stderr_tail)) end
 			if d.untrusted_path then table.insert(kids, ui.row({ button("Trust…", "trust=" .. d.untrusted_path, { variant = "primary" }) })) end
 		end
-		return { title = plan.title, children = kids, foot = { if d.phase == "running" then foot_button("Stop", CANCEL, { variant = "danger" }) else foot_button("Close", CANCEL, { variant = "primary" }) } }
+		return { title = plan.title, children = kids, foot = if d.phase == "running" then { if d.handle then foot_button("Stop", "dialog.stop", { variant = "danger" }) else nil, foot_button("Hide", CANCEL, { variant = "primary" }) }
+			else { foot_button("Close", CANCEL, { variant = "primary" }) } }
 	end
 	local kids = { if plan.file_edit then diff_node(plan.file_edit.diff) else ui.code(Plan.command_text(Cli.exe, plan.argv)) }
 	for _, e in plan.effects do table.insert(kids, ui.text(e)) end

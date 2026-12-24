@@ -118,10 +118,26 @@ eq("an empty folder keeps the fixed segment", bar(nil, nil, { merged = {}, tasks
 local moved = table.clone(snap)
 moved.merged = { rec("node", "2", LOCAL), rec("jq", "1", GLOBAL) }
 eq("an update that was installed since is not counted", bar({ tasks = "off" }, nil, moved), "main=1 local | updates=1 update")
-local function job(kind, state, title) return { id = title, kind = kind, state = state, title = title } end
+local function job(kind, state, title, over)
+	local j = { id = title, kind = kind, state = state, title = title }
+	for k, v in over or {} do j[k] = v end
+	return j
+end
 eq("one job is named", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build") }), "main=2 local | jobs=build")
-eq("several are counted", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build"), job("fetch", "waiting", "x") }), "main=2 local | jobs=2 running")
-eq("a failure wins", bar({ updates = "off", tasks = "off", missing = "off" }, { job("run", "running", "build"), job("run", "failed", "lint") }), "main=2 local | jobs=lint failed")
+local QUIET = { updates = "off", tasks = "off", missing = "off" }
+eq("those that wait are not said to run", bar(QUIET, { job("run", "running", "build"), job("run", "starting", "lint"), job("fetch", "waiting", "x") }), "main=2 local | jobs=2 running · 1 waiting")
+eq("a failure comes first and hides nothing", bar(QUIET, { job("run", "running", "build"), job("run", "failed", "lint") }), "main=2 local | jobs=lint failed · 1 running")
+eq("several failures are counted", bar(QUIET, { job("run", "failed", "a"), job("run", "failed", "b") }), "main=2 local | jobs=2 failed")
+local function jobs_text(list, cwd)
+	for _, seg in Model.bar({ cwd = cwd, merged = {} }, gsnap, list, options(QUIET), true, 1000).segments do if seg.id == "jobs" then return seg.text end end
+	return nil
+end
+eq("one job says for how long", jobs_text({ job("run", "running", "build", { at = 988 }) }), "build · 12s")
+eq("in minutes after the first", jobs_text({ job("run", "running", "build", { at = 1000 - 200 }) }), "build · 3m")
+eq("and in hours", jobs_text({ job("run", "running", "build", { at = 1000 - 3900 }) }), "build · 1h 5m")
+eq("one that has not started has no time", jobs_text({ job("run", "starting", "build", { at = 988 }) }), "build")
+eq("a job of another folder names it", jobs_text({ job("run", "running", "build", { at = 988, cwd = "C:\\ws\\api", place = "api" }) }, "C:\\ws\\web"), "build in api · 12s")
+eq("one of this folder does not", jobs_text({ job("run", "running", "build", { at = 988, cwd = "c:/ws/web", place = "web" }) }, "C:\\ws\\web"), "build · 12s")
 
 Lib.section("what may run side by side")
 local function clash(kind, other) return Model.conflict(kind, { job(other, "running", "other") }) ~= nil end

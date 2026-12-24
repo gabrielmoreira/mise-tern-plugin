@@ -63,6 +63,13 @@
 .dv .menu .btn .lbl { flex: none; }
 .dv .menu .btn .ic { color: var(--t3); }
 .dv .menu .btn.v-danger, .dv .menu .btn.v-danger .ic { color: var(--bad); }
+.menu .field { height: 28px; }
+.menu-bulk { display: flex; gap: 2px; padding: 4px 0; }
+.dv .menu .menu-bulk .btn { flex: 1; justify-content: center; padding: 0 6px; color: var(--t2); font-size: 12px; }
+.menu-items { display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; }
+.dv .menu .menu-items .btn { flex: none; }
+.dv .menu .menu-items .btn .lbl { flex: 1 1 auto; min-width: 0; text-align: left; }
+.menu-none { padding: 6px 8px; color: var(--t3); }
 .sep { flex: none; height: 1px; margin: 4px 8px; background: var(--l1); }
 
 .dv .badge { display: inline-block; flex: none; max-width: 100%; padding: 1px 7px; border: 0; border-radius: 6px; background: var(--l1); color: var(--t2); font-size: 11.5px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

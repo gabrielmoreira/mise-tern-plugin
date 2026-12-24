@@ -439,7 +439,7 @@ local function enqueue(cx, spec)
 	local other = Model.conflict(kind, Store.jobs())
 	local job = {
 		id = Store.new_id(), kind = kind, op = spec.op, title = spec.title, argv = spec.argv, command = Plan.command_text(Cli.exe, spec.argv),
-		cwd = spec.cwd, bump = spec.bump or nil, task = spec.task, state = "waiting", at = os.time(), owner = window_key(cx),
+		cwd = spec.cwd, place = spec.place or Store.place_of({}, spec.cwd), bump = spec.bump or nil, task = spec.task, state = "waiting", at = os.time(), owner = window_key(cx),
 	}
 	table.insert(jobs, job)
 	note_recent(job)
@@ -532,7 +532,7 @@ local function work_out(cwd: string?): any
 	if snap and snap.error and not snap.merged then
 		return { trouble = "mise reported a problem here (" .. tostring(snap.error) .. ").", lists = {}, segments = { { id = "main", text = "mise", icon = "warn", tone = "warning" } } }
 	end
-	return Model.bar(snap, kv.get(Store.GLOBAL_SNAPSHOT), Store.jobs(), Model.bar_options(kv.get), windows)
+	return Model.bar(snap or { cwd = cwd }, kv.get(Store.GLOBAL_SNAPSHOT), Store.jobs(), Model.bar_options(kv.get), windows, os.time())
 end
 
 redraw = function(cwd: string?)
@@ -614,7 +614,7 @@ local function popup_data(cx): any
 	local gsnap = kv.get(Store.GLOBAL_SNAPSHOT) or {}
 	return {
 		cwd = cwd or "", name = if cwd then Model.basename(string.gsub(cwd, "[/\\]+$", "")) else "mise",
-		bar = Model.bar(snap, gsnap, Store.jobs(), Model.bar_options(kv.get), windows),
+		bar = Model.bar(snap, gsnap, Store.jobs(), Model.bar_options(kv.get), windows), now = os.time(), windows = windows,
 		merged = snap.merged, locals = Model.local_tools(snap.merged, gsnap.tools, windows), updates_all = snap.outdated or {},
 		tasks = snap.tasks or {}, read_tasks = snap.tasks ~= nil, recent = Store.recent_of(cwd), jobs = Store.jobs(), checked = minutes_ago(snap.outdated_at),
 	}
@@ -727,7 +727,7 @@ end
 
 local LINK = {
 	run = function(cx, data)
-		enqueue(cx, { op = data.op, title = data.title, argv = tern.json.decode(data.args), cwd = data.cwd, bump = data.bump == "1", task = data.task })
+		enqueue(cx, { op = data.op, title = data.title, argv = tern.json.decode(data.args), cwd = data.cwd, bump = data.bump == "1", task = data.task, place = data.place })
 	end,
 	["job.show"] = function(cx, data)
 		local job = find_job(job_list(), data.id)
@@ -797,6 +797,15 @@ local function tick(cx)
 			schedule()
 		elseif ticks % REREAD_TICKS == 0 then
 			schedule() -- a folder left alone still gets its update check
+		else
+			-- The time of what runs goes on, though nothing about it changed.
+			for _, job in Store.jobs() do
+				if job.state == "running" then
+					redraw()
+					if popup and popup.kind ~= "tasks" then refresh_popup(cx) end
+					break
+				end
+			end
 		end
 	end
 	tern.timer(TICK_MS, tick)

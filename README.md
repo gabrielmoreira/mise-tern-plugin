@@ -28,9 +28,9 @@ One segment is always there: the tools of the folder in the selected tab. The ot
 - **missing**: tools the folder asks for that are not installed. The card has **Install all**.
 - **updates**: newer versions, global tools included.
 - **tasks**: type to find one, Enter runs it.
-- **running**: what runs now. One job takes you to its terminal, several open a list.
+- **running**: what runs now. One job shows its name and how long it has been running, and takes you to its terminal. Several show how many run and wait, and open a list with the folder of each.
 
-Click a segment to open its card. In **Settings › Status bar** choose what the fixed counter counts (local, global, mixed or merged), counts or tool names, which segments may appear, and whether they are separate, a single segment, or Tern widgets you place yourself.
+Click a segment to open its card. Every card says which folder it is about and has **Open mise** in the corner. In **Settings › Status bar** choose what the fixed counter counts (local, global, mixed or merged), counts or tool names, which segments may appear, and whether they are separate, a single segment, or Tern widgets you place yourself.
 
 The numbers come from Tern's status line, so the bar needs its *Status* item (Tern shows it by default).
 
@@ -46,6 +46,7 @@ The numbers come from Tern's status line, so the bar needs its *Status* item (Te
 
 **Tasks**
 - Every task mise knows for the folder. Pick one with a click, or with the arrows and Enter; type its arguments, if any, and Enter runs it.
+- **All**, **Local** and **Global** are one click away. **Groups** lists the prefixes (`lint:`, `deploy:`): type to find some, tick the ones you want, or press Enter to see only what you found.
 - **New task** and **Edit** use a form. Fill in what you need and leave the rest empty; only the fields you fill are written. **Source** shows the exact TOML.
 - Editing rewrites only the lines you changed. Comments, other keys and neighbouring tasks stay as they are.
 
@@ -55,7 +56,7 @@ The arrows, Enter and Escape work everywhere, and typing goes to the search.
 
 ## Changes run in a real terminal
 
-Tasks, installs and upgrades run in a terminal below, with colours, progress bars and prompts, and stay there for you to scroll back. Several run at once: tasks never wait, and installs and upgrades of different tools run in parallel. Changes that write a config file go one at a time, because mise can lose edits when two of them write the same file; the next one starts by itself. In Settings you can send them to a new tab, or keep the output inside the panel.
+Tasks, installs, upgrades and removals run in a terminal below, with colours, progress bars and prompts, and stay there for you to scroll back. Several run at once: tasks never wait, and installs and upgrades of different tools run in parallel. Changes that write a config file go one at a time, because mise can lose edits when two of them write the same file; the next one starts by itself. In Settings you can send them to a new tab, or keep the output inside the panel; you can hide that dialog and the command goes on.
 
 ## What you see before anything changes
 

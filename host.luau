@@ -83,7 +83,7 @@ local SUBMIT = { ["add.submit"] = true, ["task.submit"] = true, ["setting.submit
 
 -- What an open dialog lets through: its own actions, not a click that was on its way to the screen behind it.
 local function allowed(act: string): boolean
-	return act == "dialog.close" or SUBMIT[act] == true or act == "trust" or act == "copy" or act == "open"
+	return act == "dialog.close" or act == "dialog.stop" or SUBMIT[act] == true or act == "trust" or act == "copy" or act == "open"
 		or string.find(act, "^plan%.") ~= nil or string.find(act, "^add%.") ~= nil or string.find(act, "^upgrade%.") ~= nil
 		or string.find(act, "^remove%.") ~= nil or string.find(act, "^taskform%.") ~= nil
 end

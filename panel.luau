@@ -19,7 +19,9 @@ local used, scope
 local focus_seen, cursor_seen, embedded, layered = 0, nil, {}, false
 
 -- Which menu is open. Only the panel needs to know, so it stays here and a change redraws the last model.
+-- `menu_query` is what was typed in its search.
 local open_menu: string? = nil
+local menu_query = ""
 local last_model
 
 local draw, render
@@ -55,15 +57,19 @@ end
 
 local function set_menu(ui, key: string?)
 	if open_menu == key then return end
-	open_menu = key
+	open_menu, menu_query = key, ""
 	render(ui, last_model)
+	if key and fields.menu then ui.focus(fields.menu) end
 end
 
-local function click(action: string)
+-- `keep`: the menu it is in stays open, for ticking several.
+local function click(action: string, keep: boolean?)
 	return function(ui, ev, node)
 		if innermost(ev.target) ~= node.key then return end
-		set_menu(ui, nil)
+		if not keep then set_menu(ui, nil) end
 		ui.send(node.key, "action", action)
+		-- After a tick with the pointer, typing goes on filtering; with the keyboard the focus stays on the tick.
+		if keep and ev.value ~= "enter" and fields.menu then ui.focus(fields.menu) end
 	end
 end
 
@@ -132,7 +138,7 @@ function KIND.button(parent, index, p)
 		["aria-pressed"] = if p.on ~= nil then tostring(p.on == true) elseif p.check ~= nil then tostring(p.check) else nil,
 		["aria-disabled"] = if off then "true" else nil,
 		-- A disabled button still swallows the click, so the row around it does not open.
-		on = press(if off or not p.actions or not p.actions.click then function() end else click(p.actions.click)), keys = ENTER,
+		on = press(if off or not p.actions or not p.actions.click then function() end else click(p.actions.click, p.keep)), keys = ENTER,
 	})
 	if p.check ~= nil then
 		kit.el(node, "box", "span", { class = "check" .. (if p.check then " on" else ""), ["aria-hidden"] = "true", icon = if p.check then "check" else nil })
@@ -145,6 +151,50 @@ function KIND.button(parent, index, p)
 	if p.count then kit.el(node, "n", "span", { class = "count", text = tostring(p.count) }) end
 end
 
+-- What a menu with a `search` holds: the items the typed text finds, and buttons that tick or clear all of those at once.
+-- Enter ticks them and nothing else. The host hears `<pick>.show`, `.hide` or `.only` with their ids, a line each.
+local function pick_list(list, p, c)
+	local found, ids = {}, {}
+	local q = string.lower(menu_query)
+	for _, item in c do
+		if string.find(string.lower(item.p.text), q, 1, true) then
+			table.insert(found, item)
+			table.insert(ids, item.p.id)
+		end
+	end
+	local all = table.concat(ids, "\n")
+	local field = kit.el(list, "q", "input", {
+		class = "field", type = "text", value = menu_query, placeholder = p.search, ["aria-label"] = p.search, autocomplete = "off", spellcheck = "false",
+		["data-role"] = "mise.menu-search",
+		on = {
+			input = function(ui, ev)
+				menu_query = ev.value
+				render(ui, last_model)
+			end,
+			-- The arrows stay in the field: they would move the table behind the menu.
+			shortcut = function(ui, ev)
+				if ev.value ~= "enter" or #found == 0 then return end
+				set_menu(ui, nil)
+				ui.send("panel", "action", p.pick .. ".only=" .. all)
+			end,
+		},
+		keys = { enter = "enter", up = "up", down = "down" },
+	})
+	fields.menu = field.key
+	local bulk = kit.el(list, "bulk", "div", { class = "menu-bulk" })
+	up[bulk.key] = list.key
+	for i, b in { { "Select all", "show" }, { "Select none", "hide" } } do
+		KIND.button(bulk, i, {
+			key = "bulk:" .. b[2], role = "mise.menu:" .. b[2], text = b[1], variant = "quiet", keep = true,
+			disabled = #found == 0, actions = { click = p.pick .. "." .. b[2] .. "=" .. all },
+		})
+	end
+	local items = kit.el(list, "items", "div", { class = "menu-items" })
+	up[items.key] = list.key
+	children(items, found)
+	if #found == 0 then kit.el(items, "none", "div", { class = "menu-none", text = "No match" }) end
+end
+
 -- A button that opens a menu of buttons below it. Choosing one, Escape and a press outside close it.
 function KIND.menu(parent, index, p, c)
 	local node = place(parent, index, p, "span", { class = "menu-root", ["data-role"] = p.role })
@@ -152,7 +202,7 @@ function KIND.menu(parent, index, p, c)
 	local open = open_menu == key
 	local text = p.text or ""
 	local trigger = kit.el(node, "b", "button", {
-		class = "btn v-quiet" .. (if text == "" then " sq" else "") .. (if open then " open" else ""), type = "button", title = p.title,
+		class = "btn v-" .. (p.look or "quiet") .. (if text == "" then " sq" else "") .. (if p.on then " on" else "") .. (if open then " open" else ""), type = "button", title = p.title,
 		["aria-label"] = if text == "" then p.title else nil, ["aria-haspopup"] = "menu", ["aria-expanded"] = tostring(open),
 		on = press(function(ui) set_menu(ui, if open then nil else key) end), keys = ENTER,
 	})
@@ -167,7 +217,7 @@ function KIND.menu(parent, index, p, c)
 	})
 	up[list.key] = key
 	clickable[list.key] = true
-	children(list, c)
+	if p.search then pick_list(list, p, c) else children(list, c) end
 end
 
 function KIND.sep(parent, index)

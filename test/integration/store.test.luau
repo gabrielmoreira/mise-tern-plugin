@@ -94,6 +94,19 @@ eq("the window gets the command", asked and asked.args, '["install"]')
 eq("with its folder", asked and asked.cwd, proj)
 eq("and what it is", asked and asked.op, "install")
 check("nothing ran in the panel", not fs.isDir(w.env.MISE_INSTALLS_DIR .. "/jq"))
+eq("and where it applies", asked and asked.place, "app")
+
+-- mise took 9 s and more to remove one tool from a real config, with the whole panel behind a dialog.
+Lib.section("so does a removal from a config")
+Shim.effects = {}
+Store.dispatch(S, "remove.open", jq.id)
+Store.dispatch(S, "remove.config")
+eq("the plan has a short name", S.dialog.plan.title, "Remove jq")
+Store.dispatch(S, "plan.run")
+asked = effect_of("run")
+eq("no dialog stays open", S.dialog, nil)
+eq("the window gets it", asked and asked.op, "unuse")
+check("the panel edited nothing", string.find(fs.readFile(proj .. "/mise.toml"), "jq", 1, true) ~= nil)
 
 Lib.section("or in the panel, when the settings say so")
 Shim.kv["mise.runIn"] = "panel"
@@ -103,7 +116,20 @@ check("it does not overlap a removal in a terminal", S.dialog.phase == "review" 
 Shim.kv["mise.jobs"] = nil
 Store.dispatch(S, "plan.run")
 eq("claimed while it runs", Shim.kv["mise.panelJob"] and Shim.kv["mise.panelJob"].kind, "fetch")
+local hidden = S.dialog
+Store.dispatch(S, "dialog.close")
+check("closing the dialog leaves the screen free and the change running", S.dialog == nil and S.running == hidden and not hidden.cancelled)
+Store.dispatch(S, "install.missing")
+check("a second one waits for it", S.dialog.phase == "review" and S.dialog.warning ~= nil, S.dialog.warning)
+Store.dispatch(S, "dialog.close")
+Store.dispatch(S, "dialog.show")
+check("and it can be looked at again", S.dialog == hidden)
+Store.dispatch(S, "dialog.close")
+Shim.effects = {}
 check("run finishes", Shim.wait_for(function() return S.running == nil end, 120))
+eq("its end is said, as nobody sees it", (effect_of("toast") or {}).text, hidden.plan.title .. ": done")
+eq("without a dialog in the way", S.dialog, nil)
+S.dialog = hidden
 eq("phase done", S.dialog.phase, "done")
 check("history recorded the run", #S.history == 1 and S.history[1].status == "ok" and string.find(S.history[1].argv, "install", 1, true) ~= nil)
 check("history persisted to kv", Shim.kv["mise.history"] ~= nil)

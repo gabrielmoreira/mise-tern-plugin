@@ -308,6 +308,35 @@ function Model.conflict(kind: string, jobs: { any }): any
 	return nil
 end
 
+-- "12s", "3m", "1h 5m".
+function Model.duration(seconds: number): string
+	local s = math.max(0, math.floor(seconds))
+	if s < 60 then return s .. "s" end
+	local m = s // 60
+	return if m < 60 then m .. "m" else m // 60 .. "h " .. m % 60 .. "m"
+end
+
+function Model.job_time(job: any, now: number?): string?
+	return if now and job.at and job.state == "running" then Model.duration(now - job.at) else nil
+end
+
+-- One job by name, folder (when it is not `cwd`) and time; several by how many run, wait and failed. Also whether one failed.
+function Model.jobs_text(jobs: { any }, cwd: string?, windows: boolean, now: number?): (string, boolean)
+	local running, waiting, failed = {}, {}, {}
+	for _, job in jobs do table.insert(if job.state == "failed" then failed elseif job.state == "waiting" then waiting else running, job) end
+	local words = {}
+	if #failed > 0 then table.insert(words, if #failed == 1 then failed[1].title .. " failed" else #failed .. " failed") end
+	if #jobs == 1 and #running == 1 then
+		local job = running[1]
+		local elsewhere = job.place and job.cwd and cwd and not Model.same_path(job.cwd, cwd, windows)
+		table.insert(words, job.title .. (if elsewhere then " in " .. job.place else ""))
+		local time = Model.job_time(job, now)
+		if time then table.insert(words, time) end
+	elseif #running > 0 then table.insert(words, #running .. " running") end
+	if #waiting > 0 then table.insert(words, #waiting .. " waiting") end
+	return table.concat(words, " · "), #failed > 0
+end
+
 -- The status bar ---------------------------------------------------------------------------------------------------
 -- One fixed segment (what the folder asks for) and up to four that exist only while they have something to say.
 
@@ -368,7 +397,8 @@ end
 -- What the bar says about a folder. `snap` is its snapshot { merged, outdated, tasks }, `gsnap` the global one
 -- { tools, outdated }; both may be nil or partial while they are read. Returns { ready, segments = { { id, text, icon, tone } },
 -- lists = { missing, updates, tasks, jobs } }. Segments that have nothing to say are absent; "main" always is there.
-function Model.bar(snap: any, gsnap: any, jobs: { any }, o: { [string]: string }, windows: boolean): any
+-- `now` (os.time) adds for how long the only job has been running.
+function Model.bar(snap: any, gsnap: any, jobs: { any }, o: { [string]: string }, windows: boolean, now: number?): any
 	local mc, gc = snap and snap.merged, gsnap and gsnap.tools
 	local lc = Model.local_tools(mc, gc, windows)
 	local list = if o.mode == "global" then gc elseif o.mode == "local" then lc else mc
@@ -403,11 +433,9 @@ function Model.bar(snap: any, gsnap: any, jobs: { any }, o: { [string]: string }
 	local function add(id: string, words: string, icon: string, tone: string?)
 		table.insert(out.segments, { id = id, text = words, icon = icon, tone = tone })
 	end
-	local active, failed = {}, {}
-	for _, job in jobs do table.insert(if ACTIVE[job.state] then active else failed, job) end
-	if o.job == "on" then
-		if #failed > 0 then add("jobs", if #failed == 1 then failed[1].title .. " failed" else #failed .. " failed", "warn", "error")
-		elseif #active > 0 then add("jobs", if #active == 1 then active[1].title else #active .. " running", "terminal", "accent") end
+	if o.job == "on" and #jobs > 0 then
+		local words, failed = Model.jobs_text(jobs, snap and snap.cwd, windows, now)
+		add("jobs", words, if failed then "warn" else "terminal", if failed then "error" else "accent")
 	end
 	if o.missing == "on" and #missing > 0 then add("missing", #missing .. " missing", "download", "warning") end
 	if o.updates ~= "off" and #updates > 0 then add("updates", plural(#updates, "update"), "arrow-up", "accent") end

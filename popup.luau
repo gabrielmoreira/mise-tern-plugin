@@ -54,6 +54,12 @@ local KIND = {}
 
 local GLOBAL_SHOWN = 12
 
+-- Every card ends the same way: where it looks, what else it offers, and the way to the panel in the corner.
+local function foot(where: string, d, target: string, extra)
+	local more = View.button("Open mise", "panel=" .. target, { variant = "default" })
+	return { View.with(View.text(where, "cut count-text", "muted"), { title = d.cwd }), extra or more, if extra then more else nil }
+end
+
 function KIND.main(p, d)
 	local out, newer = {}, {}
 	for _, u in d.updates_all do newer[u.tool] = u end
@@ -62,7 +68,7 @@ function KIND.main(p, d)
 	for _, r in d.merged or {} do if not here[r] then table.insert(global, r) end end
 	local lists = d.bar.lists
 	if #d.jobs > 0 then
-		table.insert(out, View.row("line", { View.text(if #d.jobs == 1 then d.jobs[1].title else #d.jobs .. " running or waiting", "cut"), View.button("Show", "kind=jobs") }))
+		table.insert(out, View.row("line", { View.text((Model.jobs_text(d.jobs, d.cwd, d.windows, d.now)), "cut"), View.button("Show", "kind=jobs") }))
 	end
 	if #lists.missing > 0 then
 		table.insert(out, View.row("line", { View.text(#lists.missing .. " missing", "cut", "warning"), View.button("Install all", "install", { icon = "download" }) }))
@@ -81,8 +87,8 @@ function KIND.main(p, d)
 		if #global > #shown then table.insert(out, View.button("All " .. #global .. " global tools", "panel=tools:global")) end
 	end
 	return {
-		title = d.name, act = View.button("Open mise", "panel=home", {}), body = out,
-		foot = { View.text(View.short_path(d.cwd), "cut count-text", "muted"), View.button(plural(#lists.tasks, "task"), "kind=tasks", { icon = "play" }) },
+		title = d.name, body = out,
+		foot = foot(View.short_path(d.cwd), d, "home", View.button(plural(#lists.tasks, "task"), "kind=tasks", { icon = "play" })),
 	}
 end
 
@@ -93,7 +99,7 @@ function KIND.missing(_p, d)
 	end
 	if #rows == 0 then table.insert(out, View.empty("check", "Nothing is missing")) end
 	return { title = #rows .. " missing", act = if #rows > 0 then View.button("Install all", "install", { icon = "download", variant = "primary" }) else nil, body = out,
-		foot = { View.text(View.short_path(d.cwd), "cut count-text", "muted"), View.button("Show in mise", "panel=tools:missing") } }
+		foot = foot(d.name, d, "tools:missing") }
 end
 
 function KIND.updates(_p, d)
@@ -109,7 +115,7 @@ function KIND.updates(_p, d)
 	group(out, "Global", global, draw)
 	if #rows == 0 then table.insert(out, View.empty("check", "Everything is up to date")) end
 	return { title = plural(#rows, "update"), act = if #rows > 0 then View.button("Upgrade…", "upgrade", { icon = "arrow-up", variant = "primary" }) else nil, body = out,
-		foot = { View.text(if d.checked then "Checked " .. d.checked else "", "cut count-text", "muted"), View.button("Show in mise", "panel=tools:updates") } }
+		foot = foot(d.name .. (if d.checked then " · checked " .. d.checked else ""), d, "tools:updates") }
 end
 
 function KIND.tasks(p, d)
@@ -142,19 +148,19 @@ function KIND.tasks(p, d)
 	if #order == 0 then
 		table.insert(out, if not d.read_tasks then ui.progress(nil, "Reading tasks…") elseif p.q ~= "" then View.empty("search", "No task matches") else View.empty("play", "No tasks here"))
 	end
-	return { title = "Run a task", act = View.button("Open mise", "panel=tasks", {}), body = out, search = "Type to find, Enter runs it", cursor = current and "task:" .. current,
-		foot = { View.text(View.short_path(d.cwd), "cut count-text", "muted"), if #d.jobs > 0 then View.button(#d.jobs .. " running", "kind=jobs", { icon = "terminal" }) else nil } }
+	return { title = "Run a task", body = out, search = "Type to find, Enter runs it", cursor = current and "task:" .. current,
+		foot = foot(d.name, d, "tasks", if #d.jobs > 0 then View.button(if #d.jobs == 1 then "1 job" else #d.jobs .. " jobs", "kind=jobs", { icon = "terminal" }) else nil) }
 end
 
 function KIND.jobs(_p, d)
 	local out = {}
-	for _, job in d.jobs do table.insert(out, View.job_row(job, d.jobs)) end
+	for _, job in d.jobs do table.insert(out, View.job_row(job, d.jobs, d.now)) end
 	if #out == 0 then table.insert(out, View.empty("check", "Nothing is running")) end
-	return { title = "Running now", act = View.button("Activity", "panel=activity", {}), body = { View.with(View.col("jobs", out), { role = View.role("jobs"), key = "jobs" }) },
-		foot = { View.text(View.short_path(d.cwd), "cut count-text", "muted"), View.button("Run a task", "kind=tasks", { icon = "play" }) } }
+	return { title = "Running now", body = { View.with(View.col("jobs", out), { role = View.role("jobs"), key = "jobs" }) },
+		foot = foot(d.name, d, "activity", View.button("Run a task", "kind=tasks", { icon = "play" })) }
 end
 
--- `d`: { cwd, name, bar = Model.bar(...), locals?, merged?, updates_all, tasks, read_tasks, recent = {names}, jobs, checked? }
+-- `d`: { cwd, name, bar = Model.bar(...), locals?, merged?, updates_all, tasks, read_tasks, recent = {names}, jobs, now, windows, checked? }
 function Popup.model(p, d)
 	local card = KIND[p.kind](p, d)
 	return {
