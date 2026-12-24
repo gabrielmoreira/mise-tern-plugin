@@ -64,6 +64,8 @@ Shim.cx.new_block = function(_, kind, args, how, opts)
 end
 
 Shim.load(ROOT .. "/window.luau")
+-- Tern stops a bar that takes more than 4 ms: drawing it must never be what searches the disk for mise.
+eq("the first bar draws before mise was looked for", Shim.status_fn(win.panes[1])[1].text, "mise")
 local Store = Shim.load(ROOT .. "/store.luau")
 local kv = Shim.kv
 

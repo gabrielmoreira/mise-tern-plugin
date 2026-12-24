@@ -42,8 +42,10 @@ local function last_folder(): string?
 	return focus and focus.cwd
 end
 
+local looked = false -- whether mise was searched for at all
 local function ensure_exe(): boolean
 	if Cli.exe then return true end
+	looked = true
 	local found = Locate.find(kv.get("mise.executable"))
 	Cli.located, Cli.exe = found, found.path
 	return Cli.exe ~= nil
@@ -107,6 +109,7 @@ local function schedule()
 	if scheduled then scheduled:cancel() end
 	scheduled = tern.timer(250, function(cx)
 		scheduled = nil
+		ensure_exe()
 		if not cx then return end
 		local cwd = focused_folder(cx)
 		if cwd and last_folder() ~= cwd then kv.set("mise.focus", { cwd = cwd, at = os.time() }) end
@@ -518,7 +521,9 @@ end
 
 -- What the bar says for a pane: Model.bar's result, or one segment that names what is wrong.
 local function bar_for(pane): any
-	if not ensure_exe() then
+	-- Tern gives the bar 4 ms, too little to search the disk: schedule() does that and draws again.
+	if not Cli.exe then
+		if not looked then return { lists = {}, segments = { { id = "main", text = "mise", icon = "package" } } } end
 		return { trouble = "mise was not found. Click to choose it.", lists = {}, segments = { { id = "main", text = "mise not found", icon = "warn", tone = "warning" } } }
 	end
 	local cwd = folder_of(pane)
@@ -688,7 +693,7 @@ end
 
 -- Commands -----------------------------------------------------------------------------------------------------------
 
-tern.command({ id = "open", title = "mise: Open", icon = "package", keys = { "ctrl+alt+shift+m" }, run = function(cx) open_panel(cx) end })
+tern.command({ id = "open", title = "mise: Open", icon = "package", run = function(cx) open_panel(cx) end })
 tern.command({ id = "tasks", title = "mise: Tasks", icon = "play", run = function(cx) open_panel(cx, "go", "tasks") end })
 tern.command({ id = "upgrade", title = "mise: Upgrade tools", icon = "arrow-up", run = function(cx) open_panel(cx, "upgrade.review") end })
 tern.command({

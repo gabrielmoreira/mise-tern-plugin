@@ -13,7 +13,7 @@
 tern plugin install github.com/gabrielmoreira/mise-tern-plugin
 ```
 
-Then run **mise: Open** from the command palette (`Ctrl/Cmd+Shift+P`), or press `Ctrl+Alt+Shift+M`. The panel opens beside the focused terminal and follows it: change folder in that terminal and the panel shows that folder.
+Then run **mise: Open** from the command palette (`Ctrl/Cmd+Shift+P`), or click **Open mise** in a status-bar card. The panel opens beside the focused terminal and follows it: change folder in that terminal and the panel shows that folder.
 
 Update with the same command plus `--force`.
 
