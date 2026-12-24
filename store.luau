@@ -47,11 +47,13 @@ end
 
 Store.TABS = { "home", "tools", "tasks", "config", "activity", "settings", "overview" }
 
-function Store.new(opts: { redraw: (any) -> (), effect: (any, string, any) -> () }): any
+-- `pane`: the panel this state belongs to.
+function Store.new(opts: { pane: number?, redraw: (any) -> (), effect: (any, string, any) -> () }): any
 	local scope = tern.kv.get("mise.scope")
 	return {
 		redraw_fn = opts.redraw,
 		effect_fn = opts.effect,
+		pane = opts.pane,
 		tab = "home",
 		scope = if scope == "global" or scope == "local" then scope else "merged", -- of the Tools screen
 		view = "all", -- of the Tools screen: all | updates | missing
@@ -223,7 +225,7 @@ end
 
 -- Jobs ---------------------------------------------------------------------------------------------------------------
 -- The window half owns kv "mise.jobs", because only a window sees a shell command end. A change that runs inside a panel
--- is kv "mise.panelJob"; it counts when a new one asks whether it has to wait.
+-- is kv "mise.panelJob", with that panel's pane as `panel`; it counts when a new one asks whether it has to wait.
 
 function Store.jobs(): { any }
 	local out = {}
@@ -695,7 +697,7 @@ local function claim(S, dialog: any): boolean
 	dialog.warning = nil
 	dialog.phase, dialog.output = "running", {}
 	S.running = dialog
-	tern.kv.set("mise.panelJob", { id = Store.new_id(), kind = kind, op = plan.id, title = plan.title, state = "running", at = now_s(), panel = true,
+	tern.kv.set("mise.panelJob", { id = Store.new_id(), kind = kind, op = plan.id, title = plan.title, state = "running", at = now_s(), panel = S.pane or true,
 		cwd = plan.cwd, place = Store.place_of(S, plan.cwd, plan.target) })
 	redraw(S)
 	return true

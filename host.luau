@@ -154,6 +154,7 @@ Panel = {
 		state = { cx = cx, fields = {}, heard = {}, focus = { n = 0, key = nil }, polled = tern.now() }
 		for _, key in FIELDS do state.fields[key] = "" end
 		state.store = Store.new({
+			pane = cx.pane,
 			redraw = function(_)
 				settle(state)
 				if alive(state) then cx:render() end

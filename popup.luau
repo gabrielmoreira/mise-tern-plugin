@@ -154,13 +154,16 @@ end
 
 function KIND.jobs(_p, d)
 	local out = {}
-	for _, job in d.jobs do table.insert(out, View.job_row(job, d.jobs, d.now)) end
+	for _, job in d.jobs do 
+		table.insert(out, View.job_row(job, d.jobs, d.now, if job.panel and job.panel == d.job_panel then "dialog.show=" .. job.panel else nil))
+	end
 	if #out == 0 then table.insert(out, View.empty("check", "Nothing is running")) end
 	return { title = "Running now", body = { View.with(View.col("jobs", out), { role = View.role("jobs"), key = "jobs" }) },
 		foot = foot(d.name, d, "activity", View.button("Run a task", "kind=tasks", { icon = "play" })) }
 end
 
--- `d`: { cwd, name, bar = Model.bar(...), locals?, merged?, updates_all, tasks, read_tasks, recent = {names}, jobs, now, windows, checked? }
+-- `d`: { cwd, name, bar = Model.bar(...), locals?, merged?, updates_all, tasks, read_tasks, recent = {names}, jobs, now, windows, checked?,
+-- job_panel?: the pane of the panel that runs a change, when it is in this window }
 function Popup.model(p, d)
 	local card = KIND[p.kind](p, d)
 	return {

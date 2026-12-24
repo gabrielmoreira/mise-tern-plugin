@@ -345,6 +345,28 @@ Shim.commands.tasks.run(Shim.cx)
 eq("an open one is told instead of opened again", #effects("new_block"), 1)
 local said = Shim.told[#Shim.told]
 eq("through the host", said and said.pane .. " " .. said.event.act .. " " .. said.event.value, "7 go tasks")
+
+Lib.section("the output of a change that runs in a panel")
+local function offers(node, action)
+	if type(node) ~= "table" then return false end
+	if node.p and node.p.actions and node.p.actions.click == action then return true end
+	for _, child in node.c or {} do if offers(child, action) then return true end end
+	return false
+end
+win.panes[8] = { pane = 8, kind = "plugin", block = "mise.panel", tab = 1 }
+kv["mise.panelJob"] = { id = "p", kind = "fetch", op = "install", title = "Install jq", state = "running", at = os.time(), panel = 8 }
+Shim.commands["bar-jobs"].run(Shim.cx)
+check("the card offers to show it", card() ~= nil and offers(card().model.main, "dialog.show=8"))
+Shim.effects, Shim.told = {}, {}
+act("dialog.show=8")
+eq("the card closes", card(), nil)
+eq("the panel that runs it takes the focus, not the last one used", effects("focus")[1] and effects("focus")[1][2], 8)
+eq("and opens the dialog", Shim.told[1] and Shim.told[1].pane .. " " .. Shim.told[1].event.act, "8 dialog.show")
+win.panes[8], win.focused = nil, 1
+Shim.commands["bar-jobs"].run(Shim.cx)
+check("a panel of another window cannot be shown from here", card() ~= nil and not offers(card().model.main, "dialog.show=8"))
+Shim.commands["bar-jobs"].run(Shim.cx)
+kv["mise.panelJob"] = nil
 Shim.effects = {}
 link("edit", { path = "C:/x/mise.toml", line = "4" })
 check("edit opens the file", effects("docs")[1] and effects("docs")[1][2] == "C:/x/mise.toml" and effects("docs")[1][3].line == 4)

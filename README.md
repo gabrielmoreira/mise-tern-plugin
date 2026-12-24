@@ -56,7 +56,7 @@ The arrows, Enter and Escape work everywhere, and typing goes to the search.
 
 ## Changes run in a real terminal
 
-Tasks, installs, upgrades and removals run in a terminal below, with colours, progress bars and prompts, and stay there for you to scroll back. Several run at once: tasks never wait, and installs and upgrades of different tools run in parallel. Changes that write a config file go one at a time, because mise can lose edits when two of them write the same file; the next one starts by itself. In Settings you can send them to a new tab, or keep the output inside the panel; you can hide that dialog and the command goes on.
+Tasks, installs, upgrades and removals run in a terminal below, with colours, progress bars and prompts, and stay there for you to scroll back. Several run at once: tasks never wait, and installs and upgrades of different tools run in parallel. Changes that write a config file go one at a time, because mise can lose edits when two of them write the same file; the next one starts by itself. In Settings you can send them to a new tab, or keep the output inside the panel; you can hide that dialog and the command goes on. **Show**, in the panel or in the status-bar card, brings it back.
 
 ## What you see before anything changes
 

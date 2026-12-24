@@ -253,8 +253,8 @@ local function hero(S)
 end
 
 -- One line per change or task that is running, waits or failed, here and in the status bar's card. `now` adds for how long
--- it has been running; `own`: this panel runs it and its dialog can be opened again.
-function View.job_row(job, jobs, now: number?, own: boolean?)
+-- it has been running; `show`: the action that opens the dialog of one that runs in a panel.
+function View.job_row(job, jobs, now: number?, show: string?)
 	local lead, title = ui.progress(nil, {}), job.title
 	local acts = {}
 	if job.state == "failed" then
@@ -263,7 +263,7 @@ function View.job_row(job, jobs, now: number?, own: boolean?)
 		local other = Model.conflict(job.kind, jobs)
 		lead, title = ui.node("icon", { name = "clock", small = true }), job.title .. (if other and other.id ~= job.id then " waits for " .. other.title else " waits")
 	end
-	if own then table.insert(acts, button("Show", "dialog.show", { title = "What it says" })) end
+	if show then table.insert(acts, button("Show", show, { title = "What it says" })) end
 	if job.pane then table.insert(acts, button("Show", "job.show=" .. job.id, { title = "Go to its terminal" })) end
 	if job.state == "running" and not job.panel then
 		table.insert(acts, button("", "job.stop=" .. job.id, { icon = "stop", title = "Stop (Ctrl+C)", disabled = if job.stopping then "Stopping" else nil }))
@@ -281,7 +281,7 @@ local function jobs_block(S)
 	local jobs = Store.jobs()
 	if #jobs == 0 then return nil end
 	local kids = {}
-	for _, job in jobs do table.insert(kids, View.job_row(job, jobs, nil, job.panel and S.running ~= nil and S.dialog == nil)) end
+	for _, job in jobs do table.insert(kids, View.job_row(job, jobs, nil, if job.panel and S.running and not S.dialog then "dialog.show" else nil)) end
 	return with(col("jobs", kids), { key = "jobs", role = role("jobs") })
 end
 

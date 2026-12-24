@@ -17,7 +17,7 @@ local Model = Shim.load(ROOT .. "/model.luau")
 local function new_store(cwd: string)
 	Shim.tern.kv.set("mise.focus", { cwd = cwd })
 	local S = Store.new({
-		redraw = function() end,
+		pane = 7, redraw = function() end,
 		effect = function(_, kind, data) table.insert(Shim.effects, { "effect", kind, data }) end,
 	})
 	Store.start(S)
@@ -116,6 +116,7 @@ check("it does not overlap a removal in a terminal", S.dialog.phase == "review" 
 Shim.kv["mise.jobs"] = nil
 Store.dispatch(S, "plan.run")
 eq("claimed while it runs", Shim.kv["mise.panelJob"] and Shim.kv["mise.panelJob"].kind, "fetch")
+eq("it says which panel runs it", Shim.kv["mise.panelJob"].panel, 7)
 local hidden = S.dialog
 Store.dispatch(S, "dialog.close")
 check("closing the dialog leaves the screen free and the change running", S.dialog == nil and S.running == hidden and not hidden.cancelled)

@@ -152,15 +152,16 @@ local function find_panel(cx): number?
 	return panels(cx)[1]
 end
 
+local function show_panel(cx, pane: number, act: string?, value: string?)
+	local info = cx.session:pane(pane)
+	if info and info.parked then cx.layout:unpark(pane, { focus = true }) else cx.layout:focus(pane) end
+	if act then tell(cx, pane, act, value) end
+end
+
 -- Shows the panel, opening it when there is none, and has it do `act` (a screen, a dialog).
 local function open_panel(cx, act: string?, value: string?)
 	local pane = find_panel(cx)
-	if pane then
-		local info = cx.session:pane(pane)
-		if info and info.parked then cx.layout:unpark(pane, { focus = true }) else cx.layout:focus(pane) end
-		if act then tell(cx, pane, act, value) end
-		return
-	end
+	if pane then show_panel(cx, pane, act, value) return end
 	pane = cx:new_block(KIND, if act then { act, value } else nil, "beside", { target = cx.session:focused(), dir = "right", ratio = 1 - PANEL_RATIO, focus = true })
 	if not pane then
 		cx:toast("error", "The mise panel is not loaded on this host", "Reload the plugin and try again.")
@@ -612,7 +613,9 @@ local function popup_data(cx): any
 	local cwd = folder_of(focused and cx.session:pane(focused))
 	local snap = (cwd and kv.get(Store.snapshot_key(cwd))) or {}
 	local gsnap = kv.get(Store.GLOBAL_SNAPSHOT) or {}
+	local own = kv.get("mise.panelJob")
 	return {
+		job_panel = if own and table.find(panels(cx), own.panel) then own.panel else nil,
 		cwd = cwd or "", name = if cwd then Model.basename(string.gsub(cwd, "[/\\]+$", "")) else "mise",
 		bar = Model.bar(snap, gsnap, Store.jobs(), Model.bar_options(kv.get), windows), now = os.time(), windows = windows,
 		merged = snap.merged, locals = Model.local_tools(snap.merged, gsnap.tools, windows), updates_all = snap.outdated or {},
@@ -659,6 +662,9 @@ local function popup_action(cx, act: string, value: string?)
 	elseif act == "upgrade" then
 		open_panel(cx, "upgrade.review", if Model.option("updates", kv.get) == "all" then nil else ({ ["local"] = "@here", global = "@global" })[Model.option("mode", kv.get)])
 	elseif act == "panel" then open_panel(cx, "go", value)
+	elseif act == "dialog.show" then
+		local pane = tonumber(value)
+		if pane and table.find(panels(cx), pane) then show_panel(cx, pane, act) end
 	elseif act == "job.show" then
 		local job = find_job(job_list(), value)
 		if job then show_job(cx, job) end
