@@ -35,10 +35,11 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Tern gives a shell the login environment, not the one Tern was started with: without this, a command typed in a pane of
  *  the test window would reach the developer's own mise. A small plugin puts the test world into every shell, and keeps
- *  the developer's shell profile out. */
+ *  the developer's shell profile out, and the commands typed here out of the developer's PowerShell history. */
 function worldPlugin(dir: string, env: Record<string, string>): string {
   const root = join(dir, "test-world");
-  mkdirSync(root, { recursive: true });
+  // The profile folder of the shells: PowerShell goes back to the real one, or complains, when these are missing.
+  for (const d of ["Roaming", "Local"]) mkdirSync(join(root, "AppData", d), { recursive: true });
   writeFileSync(join(root, "plugin.toml"), 'schema = 1\nid = "test-world"\nname = "Test world"\nversion = "0.1.0"\ndescription = "Test environment for shells."\nhost = "host.luau"\n');
   const pairs = Object.entries(env).map(([k, v]) => `\t[${JSON.stringify(k)}] = ${JSON.stringify(v)},`).join("\n");
   writeFileSync(join(root, "host.luau"), `local ENV = {\n${pairs}\n}
@@ -46,6 +47,8 @@ tern.on("spawn", function(spec)
 	for k, v in ENV do spec.env[k] = v end
 	if string.find(string.lower(spec.program), "pwsh", 1, true) or string.find(string.lower(spec.program), "powershell", 1, true) then
 		table.insert(spec.args, 1, "-NoProfile")
+		-- PSReadLine finds its history file through this variable, not through APPDATA.
+		spec.env.USERPROFILE = ${JSON.stringify(root)}
 	end
 	return spec
 end)
